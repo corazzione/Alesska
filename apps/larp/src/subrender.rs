@@ -2288,8 +2288,19 @@ mod tests {
         release_split_part(&P78_IN_FLIGHT, P78_PART_B);
         assert!(inject_p78_split(next.addr(), base));
         assert!(take_split_source(&P78_SRC_PHASE, at(&first)));
-        p78_signal_all_done();
+        p78_signal_stage3a();
         P78_IN_FLIGHT.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn p78_split_is_opt_in_by_default() {
+        assert!(!default_off(None));
+        for on in ["1", "true", "ON", " yes "] {
+            assert!(default_off(Some(on)), "{on}");
+        }
+        for off in ["0", "false", "off", "no", ""] {
+            assert!(!default_off(Some(off)), "{off}");
+        }
     }
 
     #[test]
@@ -2353,11 +2364,11 @@ mod tests {
 
         let worker = std::thread::spawn(move || {
             TLS_P78_EPOCH.with(|c| c.set(epoch));
-            p78_wait_stage(1);
+            assert_eq!(p78_wait_stage(1), P78Wait::Ready);
             sr.store(1, Ordering::Release);
-            p78_wait_stage(2);
+            assert_eq!(p78_wait_stage(2), P78Wait::Ready);
             sr.store(2, Ordering::Release);
-            p78_wait_stage(3);
+            assert_eq!(p78_wait_stage(3), P78Wait::Ready);
             sr.store(3, Ordering::Release);
         });
 
@@ -2372,6 +2383,74 @@ mod tests {
         p78_signal_stage3a();
         worker.join().unwrap();
         assert_eq!(stage_reached.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn p78_forced_exit_after_stage1_or_stage2_aborts_waiters_without_admitting_later_stages() {
+        let _guard = P78_SPLIT_TEST.lock().unwrap();
+        let bounded = std::time::Duration::from_millis(500);
+
+        // 1. Forced exit before Stage 1 completes -> Stage 1 waiter sees Aborted, never Ready.
+        let epoch1 = p78_sync_reset();
+        TLS_P78_EPOCH.with(|c| c.set(epoch1));
+        p78_signal_aborted_if_incomplete();
+        assert_eq!(p78_wait_stage_timeout(1, bounded), P78Wait::Aborted);
+        assert_eq!(p78_wait_stage_timeout(2, bounded), P78Wait::Aborted);
+        assert_eq!(p78_wait_stage_timeout(3, bounded), P78Wait::Aborted);
+
+        // 2. Forced exit AFTER Stage 1 capture (before Stage 2) -> Stage 2 & 3 waiters must see Aborted.
+        let epoch2 = p78_sync_reset();
+        let entered_w2 = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b2 = std::sync::Arc::clone(&entered_w2);
+        let worker2 = std::thread::spawn(move || {
+            TLS_P78_EPOCH.with(|c| c.set(epoch2));
+            assert_eq!(p78_wait_stage_timeout(1, bounded), P78Wait::Ready);
+            b2.wait();
+            let w2 = p78_wait_stage_timeout(2, bounded);
+            let w3 = p78_wait_stage_timeout(3, bounded);
+            (w2, w3)
+        });
+        p78_signal_stage1();
+        entered_w2.wait();
+        p78_signal_aborted_if_incomplete();
+        assert_eq!(worker2.join().unwrap(), (P78Wait::Aborted, P78Wait::Aborted));
+
+        // 3. Forced exit AFTER Stage 2 (before Stage 3A) -> Stage 3 waiter must see Aborted.
+        let epoch3 = p78_sync_reset();
+        let entered_w3 = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b3 = std::sync::Arc::clone(&entered_w3);
+        let worker3 = std::thread::spawn(move || {
+            TLS_P78_EPOCH.with(|c| c.set(epoch3));
+            assert_eq!(p78_wait_stage_timeout(1, bounded), P78Wait::Ready);
+            assert_eq!(p78_wait_stage_timeout(2, bounded), P78Wait::Ready);
+            b3.wait();
+            p78_wait_stage_timeout(3, bounded)
+        });
+        p78_signal_stage1();
+        p78_signal_stage2();
+        entered_w3.wait();
+        p78_signal_aborted_if_incomplete();
+        assert_eq!(worker3.join().unwrap(), P78Wait::Aborted);
+
+        // 4. `p78_sync_reset()` must clear stage3a so a fresh epoch blocks until signaled or timed out,
+        //    and a stale-epoch waiter returns Aborted instead of reading the new epoch.
+        let epoch4 = p78_sync_reset();
+        p78_signal_stage3a();
+        p78_signal_aborted_if_incomplete(); // complete epoch must NOT flip to Aborted
+        TLS_P78_EPOCH.with(|c| c.set(epoch4));
+        assert_eq!(p78_wait_stage_timeout(3, bounded), P78Wait::Ready);
+
+        let epoch5 = p78_sync_reset();
+        TLS_P78_EPOCH.with(|c| c.set(epoch5));
+        assert_eq!(
+            p78_wait_stage_timeout(3, std::time::Duration::from_millis(15)),
+            P78Wait::TimedOut,
+            "p78_sync_reset must clear stage3a so new epoch does not pass immediately"
+        );
+        // Stale epoch waiter returns Aborted when epoch advances.
+        TLS_P78_EPOCH.with(|c| c.set(epoch4));
+        assert_eq!(p78_wait_stage_timeout(3, bounded), P78Wait::Aborted);
+        p78_signal_stage3a();
     }
 
     #[repr(C)]
@@ -2584,6 +2663,82 @@ mod tests {
 
         TLS_P78_ROLE.with(|c| c.set(0));
         TLS_P78_EPOCH.with(|c| c.set(0));
+        LPT_BASE.store(saved_base, Ordering::Release);
+    }
+
+    std::arch::global_asm!(
+        "
+        .globl larp_test_site_stage4
+    larp_test_site_stage4:
+        push rbx
+        sub rsp, 0x20
+        mov rbx, rsp
+        jmp larp_p78_at_stage4
+        .globl larp_test_resume_2236
+    larp_test_resume_2236:
+        cmp rbx, rsp
+        jne 2f
+        add rsp, 0x20
+        pop rbx
+        ret
+        .globl larp_test_epilog_stage4
+    larp_test_epilog_stage4:
+        cmp rbx, rsp
+        jne 2f
+        mov eax, 999
+        add rsp, 0x20
+        pop rbx
+        ret
+    2:
+        ud2
+        "
+    );
+
+    unsafe extern "C" {
+        fn larp_test_site_stage4(a: u32, b: u32) -> u32;
+        fn larp_test_resume_2236();
+        fn larp_test_epilog_stage4();
+    }
+
+    #[test]
+    fn p78_at_stage4_stub_runs_callee_when_ready_and_skips_to_epilog_on_abort() {
+        let _guard = P78_SPLIT_TEST.lock().unwrap();
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn fake_stage4(a: u32, b: u32) -> u32 {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            a + b
+        }
+        CALLS.store(0, Ordering::Relaxed);
+        P78_STAGE4_TARGET.store(fake_stage4 as *const () as usize, Ordering::Release);
+        P78_RESUME_2236.store(larp_test_resume_2236 as *const () as usize, Ordering::Release);
+        let saved_base = LPT_BASE.load(Ordering::Acquire);
+        LPT_BASE.store(
+            (larp_test_epilog_stage4 as *const () as usize).wrapping_sub(P78_EPILOG_RVA),
+            Ordering::Release,
+        );
+
+        // Ready epoch: Part B calls 0x0549_33C0 with preserved (a, b) and resumes at 0x16f2236.
+        let epoch_ok = p78_sync_reset();
+        p78_signal_stage3a();
+        TLS_P78_ROLE.with(|c| c.set(2));
+        TLS_P78_EPOCH.with(|c| c.set(epoch_ok));
+        TLS_P78_ABORTED.with(|c| c.set(false));
+        // SAFETY: `larp_test_site_stage4` aligns rsp and handles both resume and epilog targets.
+        assert_eq!(unsafe { larp_test_site_stage4(17, 25) }, 42);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+
+        // Aborted epoch: Part B skips 0x0549_33C0 completely and jumps to P78_EPILOG_RVA.
+        let epoch_abort = p78_sync_reset();
+        p78_signal_stage1();
+        p78_signal_aborted_if_incomplete();
+        TLS_P78_EPOCH.with(|c| c.set(epoch_abort));
+        TLS_P78_ABORTED.with(|c| c.set(false));
+        assert_eq!(unsafe { larp_test_site_stage4(17, 25) }, 999);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1, "Stage 4 callee must not run on abort");
+
+        TLS_P78_ROLE.with(|c| c.set(0));
+        TLS_P78_EPOCH.with(|c| c.set(0));
+        TLS_P78_ABORTED.with(|c| c.set(false));
         LPT_BASE.store(saved_base, Ordering::Release);
     }
 }
@@ -4422,7 +4577,8 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                                 let fn_ptr = ((phase + 0x08) as *const usize).read();
                                 let pid = ((phase + 0x1C) as *const u32).read();
                                 if (phase == P11_B_PHASE.addr() && !P11_READY_FAST.load(Ordering::Acquire))
-                                    || (phase == P78_B_PHASE.addr() && !P78_STAGE1_FAST.load(Ordering::Acquire))
+                                    || (phase == P78_B_PHASE.addr()
+                                        && !(P78_STAGE1_FAST.load(Ordering::Acquire) || P78_ABORTED_FAST.load(Ordering::Acquire)))
                                 {
                                     0
                                 } else {
@@ -4508,7 +4664,9 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked
         } else {
             (*(dep_sem as *const AtomicI32)).load(Ordering::Acquire) < 0
         }) && (phase != P11_B_PHASE.addr() || P11_READY_FAST.load(Ordering::Acquire))
-            && (phase != P78_B_PHASE.addr() || P78_STAGE1_FAST.load(Ordering::Acquire));
+            && (phase != P78_B_PHASE.addr()
+                || P78_STAGE1_FAST.load(Ordering::Acquire)
+                || P78_ABORTED_FAST.load(Ordering::Acquire));
         let hoistable = dep_hoistable(ready, dep_sem != 0, allow_dep);
         if !ready && !weigh_blocked {
             return (false, false, 0);
@@ -4773,7 +4931,9 @@ fn p11_split_enabled() -> bool {
 
 fn p78_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| default_on(std::env::var("LARP_P78_SPLIT").ok().as_deref()))
+    // Opt-in (`LARP_P78_SPLIT=1`) until Stage-1 (`0x3261fd0`) parallelization
+    // and FG collision A/B validation justify enabling by default.
+    *ON.get_or_init(|| default_off(std::env::var("LARP_P78_SPLIT").ok().as_deref()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4976,13 +5136,37 @@ static P11_SYNC: (Mutex<(u64, bool)>, Condvar) = (Mutex::new((0, true)), Condvar
 static P11_PROF_FRAMES: AtomicU64 = AtomicU64::new(0);
 static P11_PROF_A_US: AtomicU64 = AtomicU64::new(0);
 static P11_PROF_B_US: AtomicU64 = AtomicU64::new(0);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum P78Wait {
+    Ready,
+    Aborted,
+    TimedOut,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct P78SyncState {
+    epoch: u64,
+    stage1: bool,
+    stage2: bool,
+    stage3a: bool,
+    aborted: bool,
+}
+
 static P78_EPOCH: AtomicU64 = AtomicU64::new(0);
 static P78_STAGE1_FAST: AtomicBool = AtomicBool::new(true);
 static P78_STAGE2_FAST: AtomicBool = AtomicBool::new(true);
 static P78_STAGE3A_FAST: AtomicBool = AtomicBool::new(true);
-// (epoch, stage1_done, stage2_done, stage3a_done)
-static P78_SYNC: (Mutex<(u64, bool, bool, bool)>, Condvar) =
-    (Mutex::new((0, true, true, true)), Condvar::new());
+static P78_ABORTED_FAST: AtomicBool = AtomicBool::new(false);
+static P78_SYNC: (Mutex<P78SyncState>, Condvar) = (
+    Mutex::new(P78SyncState {
+        epoch: 0,
+        stage1: true,
+        stage2: true,
+        stage3a: true,
+        aborted: false,
+    }),
+    Condvar::new(),
+);
 static P78_PROF_FRAMES: AtomicU64 = AtomicU64::new(0);
 static P78_PROF_A_US: AtomicU64 = AtomicU64::new(0);
 static P78_PROF_B_US: AtomicU64 = AtomicU64::new(0);
@@ -5137,6 +5321,10 @@ static P78_RESUME_1D1D: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 static P78_RESUME_1F8D: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
+static P78_RESUME_2236: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+static P78_STAGE4_TARGET: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
 static P78_RESUME_2261: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 static P78_BFAEA0_TARGET: AtomicUsize = AtomicUsize::new(0);
@@ -5167,6 +5355,7 @@ thread_local! {
     /// 2 = P78 Part B (Stage 3B + Stage 4)
     static TLS_P78_ROLE: Cell<u8> = const { Cell::new(0) };
     static TLS_P78_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static TLS_P78_ABORTED: Cell<bool> = const { Cell::new(false) };
     static TLS_P78_A_T0: Cell<u64> = const { Cell::new(0) };
     static TLS_P78_A_S1: Cell<u64> = const { Cell::new(0) };
     static TLS_P78_A_S2: Cell<u64> = const { Cell::new(0) };
@@ -5826,17 +6015,21 @@ impl P78VecHandoff {
 
 static P78_VECS: Mutex<P78VecHandoff> = Mutex::new(P78VecHandoff::new());
 
+const P78_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn p78_sync_reset() -> u64 {
     let mut g = P78_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.0 = g.0.wrapping_add(1);
-    g.1 = false;
-    g.2 = false;
-    g.3 = false;
-    let epoch = g.0;
+    g.epoch = g.epoch.wrapping_add(1);
+    g.stage1 = false;
+    g.stage2 = false;
+    g.stage3a = false;
+    g.aborted = false;
+    let epoch = g.epoch;
     P78_EPOCH.store(epoch, Ordering::Release);
     P78_STAGE1_FAST.store(false, Ordering::Release);
     P78_STAGE2_FAST.store(false, Ordering::Release);
     P78_STAGE3A_FAST.store(false, Ordering::Release);
+    P78_ABORTED_FAST.store(false, Ordering::Release);
     drop(g);
     P78_SYNC.1.notify_all();
     epoch
@@ -5847,7 +6040,7 @@ fn p78_signal_stage1() {
         return;
     }
     let mut g = P78_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.1 = true;
+    g.stage1 = true;
     drop(g);
     P78_SYNC.1.notify_all();
 }
@@ -5858,8 +6051,8 @@ fn p78_signal_stage2() {
         return;
     }
     let mut g = P78_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.1 = true;
-    g.2 = true;
+    g.stage1 = true;
+    g.stage2 = true;
     drop(g);
     P78_SYNC.1.notify_all();
 }
@@ -5871,44 +6064,92 @@ fn p78_signal_stage3a() {
         return;
     }
     let mut g = P78_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.1 = true;
-    g.2 = true;
-    g.3 = true;
+    g.stage1 = true;
+    g.stage2 = true;
+    g.stage3a = true;
     drop(g);
     P78_SYNC.1.notify_all();
 }
 
-fn p78_signal_all_done() {
-    p78_signal_stage3a();
+/// Called when Part A exits `subrender_exec_task`. If Part A finished Stage 3A
+/// normally, this is a no-op; otherwise it marks the current epoch `aborted`
+/// without setting unreached stage-completion flags so Part B wakes immediately
+/// and refuses to execute dependent stages against an incomplete producer.
+fn p78_signal_aborted_if_incomplete() {
+    if P78_STAGE3A_FAST.load(Ordering::Acquire) {
+        return;
+    }
+    let mut g = P78_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    if g.stage3a {
+        return;
+    }
+    g.aborted = true;
+    P78_ABORTED_FAST.store(true, Ordering::Release);
+    drop(g);
+    P78_SYNC.1.notify_all();
 }
 
-fn p78_wait_stage(stage: u8) {
+#[inline]
+fn p78_stage_done(g: &P78SyncState, stage: u8) -> bool {
+    match stage {
+        1 => g.stage1,
+        2 => g.stage2,
+        _ => g.stage3a,
+    }
+}
+
+fn p78_wait_stage_timeout(stage: u8, timeout: std::time::Duration) -> P78Wait {
+    let my_epoch = TLS_P78_EPOCH.with(Cell::get);
+    if P78_EPOCH.load(Ordering::Acquire) != my_epoch {
+        return P78Wait::Aborted;
+    }
     let ready_fast = match stage {
         1 => P78_STAGE1_FAST.load(Ordering::Acquire),
         2 => P78_STAGE2_FAST.load(Ordering::Acquire),
         _ => P78_STAGE3A_FAST.load(Ordering::Acquire),
     };
-    if ready_fast {
-        return;
+    if ready_fast && !P78_ABORTED_FAST.load(Ordering::Acquire) {
+        return P78Wait::Ready;
+    }
+    if P78_ABORTED_FAST.load(Ordering::Acquire) && !ready_fast {
+        return P78Wait::Aborted;
     }
     let start = light_prof_now_us();
-    let my_epoch = TLS_P78_EPOCH.with(Cell::get);
+    let deadline = std::time::Instant::now() + timeout;
     let mut g = P78_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    while g.0 == my_epoch
-        && !match stage {
-            1 => g.1,
-            2 => g.2,
-            _ => g.3,
+    let outcome = loop {
+        if g.epoch != my_epoch {
+            break P78Wait::Aborted;
         }
-    {
-        g = P78_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
-    }
+        if g.aborted {
+            break P78Wait::Aborted;
+        }
+        if p78_stage_done(&g, stage) {
+            break P78Wait::Ready;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break P78Wait::TimedOut;
+        }
+        let (next_g, wait_res) = P78_SYNC.1.wait_timeout(g, remaining).unwrap_or_else(|e| e.into_inner());
+        g = next_g;
+        if wait_res.timed_out() && g.epoch == my_epoch && !g.aborted && !p78_stage_done(&g, stage) {
+            break P78Wait::TimedOut;
+        }
+    };
     drop(g);
     let elapsed = light_prof_now_us().saturating_sub(start);
     TLS_P78_B_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
-    if lighting_prof_enabled() {
+    // Only charge in-task waits (`stage >= 2`) to `P78_PROF_B_WAIT_US` because
+    // `p78_wait_stage(1)` runs before `t0` is sampled in `lpt_exec_task`.
+    if stage >= 2 && lighting_prof_enabled() {
         P78_PROF_B_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
     }
+    outcome
+}
+
+fn p78_wait_stage(stage: u8) -> P78Wait {
+    p78_wait_stage_timeout(stage, P78_WAIT_TIMEOUT)
 }
 
 /// Scans `run_phases(list)`'s 128-entry ring buffer and inserts `P78_B_PHASE`
@@ -5916,8 +6157,13 @@ fn p78_wait_stage(stage: u8) {
 /// parallel flag set) so RAGE 9 submits Part A (Stage 1 + Stage 2 + Stage 3A)
 /// and Part B (Stage 3B + Stage 4) as adjacent GPU command lists in exact order.
 /// Rejects `phase_id == 0x25` / `arg_u32 == 0` (the Swiss-table flip/reset path).
+///
+/// Under `LARP_SUBRENDER_LPT=0` (FIFO mode without ready-gating), inserting
+/// `P78_B_PHASE` strictly after `P78_SRC_PHASE` (`pj + 1`) ensures Part A is
+/// popped before Part B, and `p78_wait_stage(1)` still blocks Part B until
+/// Stage 1 completes or aborts.
 fn inject_p78_split(list: usize, base: usize) -> bool {
-    if list == 0 || !p78_split_enabled() {
+    if list == 0 {
         return false;
     }
     // SAFETY: called on the single Render thread at entry of `run_phases(list)`.
@@ -6257,6 +6503,9 @@ extern "system" fn p78_body_entry(flag: u8) {
     let base = LPT_BASE.load(Ordering::Relaxed);
     let role = TLS_P78_ROLE.with(Cell::get);
     if flag != 0 && role == 2 {
+        if TLS_P78_ABORTED.with(Cell::get) {
+            return;
+        }
         let my_epoch = TLS_P78_EPOCH.with(Cell::get);
         let pt_len = {
             let handoff = P78_VECS.lock().unwrap_or_else(|e| e.into_inner());
@@ -6354,23 +6603,26 @@ extern "system" fn p78_at_3b_mid(rcx: usize) -> u64 {
     // SAFETY: `base + P78_MID3B_CALLEE_RVA` (`0x04FA_7A90`) is byte-verified.
     let f: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(base + P78_MID3B_CALLEE_RVA) };
     let res = f(rcx);
-    if TLS_P78_ROLE.with(Cell::get) == 2 {
-        p78_wait_stage(2);
+    if TLS_P78_ROLE.with(Cell::get) == 2 && p78_wait_stage(2) != P78Wait::Ready {
+        TLS_P78_ABORTED.with(|c| c.set(true));
+        tracing::warn!("phase=78 split: Part A exited before Stage 2; skipping Stage 4");
     }
     res
 }
 
-/// Replaces `0x016F_2231: call 0x0549_33C0` (`SITE_P78_STAGE4`, start of
-/// Stage 4 Swiss-table GC + `[0x840d8a0] ^= 1`). Part B waits for
-/// `STAGE3A_DONE` so Part A has finished all Stage 3A uploads before GC/flip.
-extern "system" fn p78_at_stage4(a: u32, b: u32) -> u64 {
-    if TLS_P78_ROLE.with(Cell::get) == 2 {
-        p78_wait_stage(3);
+/// Called by `larp_p78_at_stage4` before `0x016F_2231: call 0x0549_33C0`
+/// (`SITE_P78_STAGE4`, start of Stage 4 Swiss-table GC + `[0x840d8a0] ^= 1`).
+/// Part B waits for `STAGE3A_DONE`; if Part A aborted before Stage 3A (or
+/// Stage 2), returns `P78_EPILOG_RVA` so Part B exits cleanly without running
+/// GC or flipping `[0x840d8a0]`.
+extern "C" fn on_p78_before_stage4() -> usize {
+    if TLS_P78_ROLE.with(Cell::get) == 2
+        && (TLS_P78_ABORTED.with(Cell::get) || p78_wait_stage(3) != P78Wait::Ready)
+    {
+        TLS_P78_ABORTED.with(|c| c.set(true));
+        return LPT_BASE.load(Ordering::Relaxed) + P78_EPILOG_RVA;
     }
-    let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: `base + P78_STAGE4_CALLEE_RVA` (`0x0549_33C0`) is byte-verified.
-    let f: extern "system" fn(u32, u32) -> u64 = unsafe { std::mem::transmute(base + P78_STAGE4_CALLEE_RVA) };
-    f(a, b)
+    0
 }
 
 /// Called by `larp_p78_at_225c` right after `0x140bfaea0` returns.
@@ -6588,6 +6840,7 @@ unsafe extern "C" {
     fn larp_p78_after_stage1();
     fn larp_p78_after_stage2();
     fn larp_p78_at_1f86();
+    fn larp_p78_at_stage4();
     fn larp_p78_at_225c();
 }
 
@@ -6996,6 +7249,22 @@ larp_p78_at_1f86:
 1:
     jmp rax
 
+    .globl larp_p78_at_stage4
+larp_p78_at_stage4:
+    push rcx
+    push rdx
+    sub rsp, 0x20
+    call {on_before_stage4}
+    add rsp, 0x20
+    pop rdx
+    pop rcx
+    test rax, rax
+    jnz 1f
+    call qword ptr [rip + {stage4_target}]
+    jmp qword ptr [rip + {resume_2236}]
+1:
+    jmp rax
+
     .globl larp_p78_at_225c
 larp_p78_at_225c:
     call qword ptr [rip + {bfaea0_target}]
@@ -7012,10 +7281,13 @@ larp_p78_at_225c:
     on_after_stage1 = sym on_p78_after_stage1,
     on_after_stage2 = sym on_p78_after_stage2,
     on_at_1f86 = sym on_p78_at_1f86,
+    on_before_stage4 = sym on_p78_before_stage4,
     on_after_bfaea0 = sym on_p78_after_bfaea0,
     resume_0865 = sym P78_RESUME_0865,
     resume_1d1d = sym P78_RESUME_1D1D,
     resume_1f8d = sym P78_RESUME_1F8D,
+    resume_2236 = sym P78_RESUME_2236,
+    stage4_target = sym P78_STAGE4_TARGET,
     resume_2261 = sym P78_RESUME_2261,
     bfaea0_target = sym P78_BFAEA0_TARGET,
 );
@@ -7275,10 +7547,13 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         TLS_P11_ROLE.with(|c| c.set(p11_role));
     } else if p78_kind != 0 {
         TLS_P78_EPOCH.with(|c| c.set(P78_EPOCH.load(Ordering::Acquire)));
+        TLS_P78_ABORTED.with(|c| c.set(false));
         if p78_kind == 2 {
             // Wait for Part A to finish Stage 1 and capture `P78_VECS` before
             // starting Part B's command list recording.
-            p78_wait_stage(1);
+            if p78_wait_stage(1) != P78Wait::Ready {
+                TLS_P78_ABORTED.with(|c| c.set(true));
+            }
         }
         let p78_role = if p78_kind == 1 || p78_kind == 2 { p78_kind } else { 0 };
         TLS_P78_ROLE.with(|c| c.set(p78_role));
@@ -7392,10 +7667,13 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         }
     } else if p78_kind != 0 {
         if p78_kind == 1 {
-            // Deadlock-proof safety net: if Part A exits early by any path, unblock Part B.
-            p78_signal_all_done();
+            // Deadlock-proof cancellation net: if Part A exited before completing
+            // Stage 3A, mark the epoch aborted so Part B wakes without admitting
+            // unproduced stages.
+            p78_signal_aborted_if_incomplete();
         }
         TLS_P78_ROLE.with(|c| c.set(0));
+        TLS_P78_ABORTED.with(|c| c.set(false));
         if p78_part != 0 {
             release_split_part(&P78_IN_FLIGHT, p78_part);
         }
@@ -7481,6 +7759,8 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     P78_RESUME_0865.store(base + P78_REPLACE_AFTER_STAGE1.rva + P78_REPLACE_AFTER_STAGE1.expected.len(), Ordering::Release);
     P78_RESUME_1D1D.store(base + P78_REPLACE_AFTER_STAGE2.rva + P78_REPLACE_AFTER_STAGE2.expected.len(), Ordering::Release);
     P78_RESUME_1F8D.store(base + P78_STAGE3B_JNE_RVA, Ordering::Release);
+    P78_RESUME_2236.store(base + SITE_P78_STAGE4.rva + 5, Ordering::Release);
+    P78_STAGE4_TARGET.store(base + P78_STAGE4_CALLEE_RVA, Ordering::Release);
     P78_RESUME_2261.store(base + P78_FREE_VECS_RVA, Ordering::Release);
     P78_BFAEA0_TARGET.store(base + P78_BFAEA0_CALLEE_RVA, Ordering::Release);
 
@@ -7705,7 +7985,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
             let call_sites = [
                 (SITE_P78_BODY_CALL, call(p78_body_entry as *const () as usize)),
                 (SITE_P78_3B_MID, call(p78_at_3b_mid as *const () as usize)),
-                (SITE_P78_STAGE4, call(p78_at_stage4 as *const () as usize)),
+                (SITE_P78_STAGE4, jump(larp_p78_at_stage4 as *const () as usize)),
                 (SITE_P78_AT_225C, jump(larp_p78_at_225c as *const () as usize)),
             ];
             let call_checks: Vec<CallSitePatch> = call_sites.iter().map(|&(s, _)| s).collect();
