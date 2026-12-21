@@ -232,6 +232,12 @@ pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
     #[cfg(not(feature = "diagnostics"))]
     let _ = (origin, map, pages);
 }
+
+/// Pushes the persistent caches' queued entries to disk, for the end of a
+/// run. Returns the number of containers flushed.
+pub fn flush_caches() -> usize {
+    shader_cache::flush_shader_caches() + pipeline::flush_caches()
+}
 pub use watch::{
     ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
     title_memory_remapping,

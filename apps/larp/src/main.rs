@@ -315,6 +315,7 @@ fn main() -> Result<()> {
     struct LogFlushGuard;
     impl Drop for LogFlushGuard {
         fn drop(&mut self) {
+            larp_gpu::flush_caches();
             larp_core::logging::flush();
         }
     }

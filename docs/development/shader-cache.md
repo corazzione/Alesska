@@ -18,6 +18,27 @@ A bug in one shader is fixed in that shader. The cost for players is small, so i
 - A change in `crates/larp-shader` needs the translation table regenerated with `shader-manifest` before a release. With a current table, players rebuild only the programs whose output changed.
 - Report how many programs change for each vendor. A change that alters most of them means a long preparation for every player and needs the maintainer's approval first.
 
+## Storage layout
+
+New shader and pipeline-blob entries go to two VODKAPAK containers:
+
+| File (under the cache directory) | Owner |
+| --- | --- |
+| `shaders/shader.pak` | translated shaders (`larp-gpu::shader_cache`) |
+| `pipelines/blobs/blobs.pak` | compiled host pipeline blobs (`pipeline::blobs`) |
+
+Each container is an append-only file with a 64-byte payload alignment, a
+CRC-32 of every payload in its table of contents, and exactly one writer
+thread per file (the `<pak>.lock` file enforces one writer; other processes
+read it read-only). A container without an intact footer is recovered to its
+previous footer, never truncated, and compacted when dead space passes a
+quarter of the file.
+
+The sharded entry files of earlier builds stay readable and are never
+renamed or deleted: a miss in `shader.pak` falls back to them and backfills
+the pack without blocking the reader. `LARP_VFS=0` keeps the entry files
+instead of the shader pack.
+
 ## Before requesting a human playtest
 
 Use the deployed package and the same adapter, working directory, shader replacements, configuration and cache path as the launcher's [child process](../../launcher/src-tauri/src/process.rs). Use the normal launcher save and cache for local handoff. Check disk space and ensure the player is idle.

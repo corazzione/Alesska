@@ -10,8 +10,13 @@
 //! a game update or a converter fix only redoes what changed.
 
 mod cache;
+pub mod pak_format;
+pub mod vfs;
+pub mod vfs_writer;
 
 pub use cache::{Cache, CacheKey};
+pub use vfs::{VfsStats, VfsStore};
+pub use vfs_writer::VfsError;
 
 /// A deterministic transformation of one input into one output.
 pub trait Converter: Send + Sync {

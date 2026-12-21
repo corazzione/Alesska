@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::sync::{Once, OnceLock};
 
-use larp_pipeline::{Cache, CacheKey};
+use larp_pipeline::pak_format::KIND_SHADER;
+use larp_pipeline::{Cache, CacheKey, VfsStore};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
@@ -43,28 +44,159 @@ impl ShaderCache {
     }
 
     fn open(&self, dir: PathBuf) {
-        match Cache::open(dir.clone()) {
-            Ok(cache) => {
-                let _ = self.disk.set(Opened {
-                    cache,
-                    root: dir,
-                    trusts: Mutex::new(Vec::new()),
-                });
+        // The pack is the default; `LARP_VFS=0` keeps the entry files the
+        // project always had. A pack that cannot be opened falls back to the
+        // files: the cache may be unavailable (read-only disk, another
+        // writer), and the run must go on exactly as before.
+        let pak = if vfs_asked() {
+            let path = dir.join("shader.pak");
+            match VfsStore::open(path.clone()) {
+                Ok(store) => {
+                    tracing::info!(path = %path.display(), "shader cache: the VFS pack is in use");
+                    Some(Arc::new(store))
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        path = %path.display(),
+                        "shader cache: the VFS pack cannot be opened, the entry files are used"
+                    );
+                    None
+                }
             }
-            Err(e) => self.warn_open.call_once(|| {
-                self.store_failures.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(
+        } else {
+            None
+        };
+        // The entry files stay where the old method put them, readable and
+        // imported into the pack on a miss.
+        let files = match Cache::open(dir.clone()) {
+            Ok(files) => Some(files),
+            Err(e) => {
+                if pak.is_none() {
+                    self.warn_open.call_once(|| {
+                        self.store_failures.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            error = %e,
+                            "shader cache: cannot be opened, every shader is translated afresh"
+                        );
+                    });
+                    return;
+                }
+                tracing::debug!(
                     error = %e,
-                    "shader cache: cannot be opened, every shader is translated afresh"
+                    "shader cache: the entry files cannot be opened, nothing is imported into the pack"
                 );
-            }),
+                None
+            }
+        };
+        let _ = self.disk.set(Opened {
+            cache: Disk { pak, files },
+            root: dir,
+            trusts: Mutex::new(Vec::new()),
+        });
+    }
+}
+
+/// Where translated shaders live: the `shader.pak` VFS in front of the
+/// sharded entry files of the original layout. Both may be present: a read
+/// falls back to the files on a pack miss (and backfills the pack), and a
+/// write goes to the pack when this process owns its writer, else to the
+/// files.
+#[derive(Clone)]
+struct Disk {
+    /// The append-only pack, when it could be opened.
+    pak: Option<Arc<VfsStore>>,
+    /// The sharded entry files, kept readable and writable.
+    files: Option<Cache>,
+}
+
+impl Disk {
+    /// Reads the entry of `key`: the pack first, then the legacy files.
+    fn read(&self, key: &CacheKey) -> Option<Vec<u8>> {
+        if let Some(pak) = &self.pak
+            && let Ok(Some(bytes)) = pak.get(pak_key(key), pak_meta(key))
+        {
+            return Some(bytes);
+        }
+        let bytes = std::fs::read(self.files.as_ref()?.path_for(key)).ok()?;
+        // Backfill without ever blocking the reader on it.
+        if let Some(pak) = &self.pak {
+            let _ = pak.try_insert(pak_key(key), pak_meta(key), KIND_SHADER, bytes.clone());
+        }
+        Some(bytes)
+    }
+
+    /// Stores the entry of `key`.
+    fn store(&self, key: &CacheKey, bytes: &[u8]) -> anyhow::Result<()> {
+        if let Some(pak) = &self.pak
+            && pak.is_writable()
+        {
+            return pak
+                .insert(pak_key(key), pak_meta(key), KIND_SHADER, bytes.to_vec())
+                .map_err(anyhow::Error::from);
+        }
+        match &self.files {
+            Some(files) => files.store(key, bytes),
+            None => anyhow::bail!("no shader cache backend"),
         }
     }
+
+    /// The loose file path of `key` (or the pack's when no files exist).
+    #[cfg(test)]
+    fn path_for(&self, key: &CacheKey) -> PathBuf {
+        match &self.files {
+            Some(files) => files.path_for(key),
+            None => self
+                .pak
+                .as_ref()
+                .map_or_else(PathBuf::new, |pak| pak.path().to_path_buf()),
+        }
+    }
+
+    /// Pushes the queued entries of the pack to disk; 1 when a pack exists.
+    fn flush(&self) -> usize {
+        match &self.pak {
+            Some(pak) if pak.is_writable() => usize::from(pak.flush().is_ok()),
+            _ => 0,
+        }
+    }
+}
+
+/// The pack's `u64` key: the first word of the entry key's digest. A collision
+/// cannot serve another entry's bytes: the stored body is bound to the full
+/// `CacheKey` by `entry_digest` and is verified on decode.
+fn pak_key(key: &CacheKey) -> u64 {
+    u64::from_le_bytes(key.as_bytes()[..8].try_into().expect("eight bytes"))
+}
+
+/// The pack's two metadata words: the next sixteen bytes of the entry key's
+/// digest, compared on every read.
+fn pak_meta(key: &CacheKey) -> [u64; 2] {
+    let bytes = key.as_bytes();
+    [
+        u64::from_le_bytes(bytes[8..16].try_into().expect("eight bytes")),
+        u64::from_le_bytes(bytes[16..24].try_into().expect("eight bytes")),
+    ]
 }
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
     CACHE.open(dir);
+}
+
+/// Whether the VFS pack is used instead of the entry files: the default.
+/// `LARP_VFS=0` (`off`, `false`) keeps the entry files. The files stay
+/// readable either way - the pack falls back to them on a miss - so the
+/// choice only changes where new entries go.
+fn vfs_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("LARP_VFS") {
+        None => true,
+        Some(v) => {
+            let v = v.to_string_lossy();
+            !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+        }
+    })
 }
 
 /// Shaders found in the cache and translated since the start.
@@ -764,7 +896,7 @@ fn cache_key(
 }
 
 struct Opened {
-    cache: Cache,
+    cache: Disk,
     root: PathBuf,
     trusts: Mutex<Vec<([u8; 16], Arc<Trust>)>>,
 }
@@ -838,9 +970,9 @@ impl Trust {
     }
 }
 
-fn read_shader(path: &Path, lookup: &Lookup) -> Option<HostShader> {
+fn read_shader(disk: &Disk, lookup: &Lookup) -> Option<HostShader> {
     let _zone = larp_tracy::zone!("shader cache: read");
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = disk.read(&lookup.key)?;
     let shader = decode(&lookup.key, &bytes)?;
     if let KeyBasis::Output { digest, .. } = lookup.basis
         && digest_body_bytes(&bytes[..bytes.len() - blake3::OUT_LEN]) != digest
@@ -854,7 +986,7 @@ impl ShaderCache {
     fn cached_dxil(&self, key: impl FnOnce() -> Lookup) -> Option<Vec<u8>> {
         let disk = self.disk.get()?;
         let lookup = key();
-        let shader = read_shader(&disk.cache.path_for(&lookup.key), &lookup)?;
+        let shader = read_shader(&disk.cache, &lookup)?;
         lookup.allowed().then_some(shader.dxil)
     }
 
@@ -869,7 +1001,7 @@ impl ShaderCache {
             return translate(container);
         };
         let lookup = key();
-        if let Some(shader) = read_shader(&disk.cache.path_for(&lookup.key), &lookup) {
+        if let Some(shader) = read_shader(&disk.cache, &lookup) {
             let _guard = lookup.trust.as_ref().map(|t| t.publication.lock().unwrap());
             if lookup.allowed() {
                 if lookup.trust.is_some() {
@@ -925,7 +1057,7 @@ struct Canary {
     container: Vec<u8>,
     variant: Variant,
     lookup: Lookup,
-    cache: Cache,
+    cache: Disk,
 }
 impl Canary {
     /// Returns `Ok(true)` if verified, `Ok(false)` if stale/invalidated and
@@ -1002,7 +1134,7 @@ impl Canaries {
             result: OnceLock::new(),
         }
     }
-    fn enqueue(&self, container: &[u8], variant: Variant, lookup: &Lookup, cache: &Cache) {
+    fn enqueue(&self, container: &[u8], variant: Variant, lookup: &Lookup, cache: &Disk) {
         if self.eligible.fetch_add(1, Ordering::Relaxed) >= CANARY_LIMIT {
             return;
         }
@@ -1047,6 +1179,12 @@ pub fn finish_canaries() -> Result<usize, String> {
         return Err("translation manifest distrusted".into());
     }
     Ok(count)
+}
+
+/// Pushes the shader cache's queued entries to disk, for the end of a run.
+/// Returns the number of packs flushed.
+pub fn flush_shader_caches() -> usize {
+    CACHE.disk.get().map_or(0, |disk| disk.cache.flush())
 }
 
 /// The cache file format's name. `VSH5`: adds promoted root/table bindings,
@@ -1422,6 +1560,21 @@ mod tests {
     }
 
     impl ShaderCache {
+        /// Opens only the sharded entry files, as the tests of that layout
+        /// expect (the pack would take their writes).
+        #[cfg(test)]
+        fn open_files(&self, dir: PathBuf) {
+            let files = Cache::open(dir.clone()).unwrap();
+            let _ = self.disk.set(Opened {
+                cache: Disk {
+                    pak: None,
+                    files: Some(files),
+                },
+                root: dir,
+                trusts: Mutex::new(Vec::new()),
+            });
+        }
+
         fn test_cached(
             &self,
             c: &[u8],
@@ -1467,7 +1620,9 @@ mod tests {
             let root = std::env::temp_dir().join(format!("larp-shader-cache-{name}-{}", std::process::id()));
             std::fs::create_dir(&root).unwrap();
             let cache = ShaderCache::new();
-            cache.open(root.clone());
+            // These tests exercise the sharded entry files: they read and
+            // damage them on disk directly.
+            cache.open_files(root.clone());
             // Compute the original converter's key independently of cache_key().
             let mut input = vec![3; 32];
             input.extend([1, 0]);
@@ -1542,6 +1697,45 @@ mod tests {
         assert_eq!(result.unwrap(), shader());
         assert_eq!(cache.test_probe(no_key), None);
         assert_eq!(cache.store_failures.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn the_pak_serves_entries_and_backfills_the_legacy_files() {
+        let root = std::env::temp_dir().join(format!("larp-shader-pak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let cache = ShaderCache::new();
+        cache.open(root.clone());
+        let files = Cache::open(root.clone()).unwrap();
+        // The pack is the default and lives at shader.pak.
+        assert!(root.join("shader.pak").exists(), "the pack was created");
+
+        // A translation goes to the pack, not to a loose entry file.
+        assert_eq!(cache.test_probe(Fixture::key), None);
+        assert_eq!(
+            cache.test_cached(b"container", Fixture::key, |_| Ok(shader())).unwrap(),
+            shader()
+        );
+        assert_eq!(cache.test_probe(Fixture::key), Some(shader().dxil));
+        assert!(
+            !files.path_for(&Fixture::key()).exists(),
+            "the pack took the write"
+        );
+
+        // A legacy entry file (written by an older build) still answers a
+        // miss, and is backfilled into the pack.
+        let legacy_key = CacheKey::for_version("shader.dxil", 7, b"legacy");
+        files
+            .store(&legacy_key, &encode(&legacy_key, &shader()))
+            .unwrap();
+        assert_eq!(cache.test_probe(|| legacy_key), Some(shader().dxil));
+        cache.disk.get().unwrap().cache.flush();
+        let store = cache.disk.get().unwrap().cache.pak.clone().unwrap();
+        let key = pak_key(&legacy_key);
+        assert_eq!(store.get(key, pak_meta(&legacy_key)).unwrap(), Some(encode(&legacy_key, &shader())));
+
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

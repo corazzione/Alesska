@@ -116,6 +116,9 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn translation_inputs() {
     // build() hashes both the translator and shader_cache.rs itself.
+    // Updated when the shader cache moved to shader.pak: shader_cache.rs is
+    // part of the translation identity by design, so this one-time
+    // invalidation is expected (the VSH5 entry format did not change).
     pin(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]).map(stock),
