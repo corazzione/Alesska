@@ -38,10 +38,10 @@
 //!   checksum is the first 8 bytes of a BLAKE3 hash of the footer fields
 //!   (`blake3` is already used by this crate). It is an integrity check, not
 //!   a cryptographic authentication of the file.
-//! - **Compression**: the notes sketched LZ4. `lz4_flex` is not a dependency
-//!   of this workspace either, while `zlib-rs` is, so entries are stored
-//!   either uncompressed ([`COMPRESSION_NONE`]) or as a zlib stream
-//!   ([`COMPRESSION_ZLIB`]). The reader understands both.
+//! - **Compression**: the notes sketched LZ4. It is now the preferred method
+//!   ([`COMPRESSION_LZ4`], `lz4_flex`), with zlib ([`COMPRESSION_ZLIB`])
+//!   tried after it and kept readable for entries of earlier builds, and
+//!   [`COMPRESSION_NONE`] when neither shrinks the payload.
 
 use std::collections::HashMap;
 
@@ -68,6 +68,9 @@ pub const COMPRESSION_NONE: u8 = 0;
 
 /// Entry payload stored as a zlib stream (`zlib-rs`).
 pub const COMPRESSION_ZLIB: u8 = 1;
+
+/// Entry payload stored as an LZ4 block (`lz4_flex`).
+pub const COMPRESSION_LZ4: u8 = 2;
 
 /// Entry holding a translated shader.
 pub const KIND_SHADER: u8 = 0;
@@ -340,7 +343,7 @@ pub struct PakEntry {
     pub stored_size: u32,
     /// Bytes after decompression.
     pub raw_size: u32,
-    /// [`COMPRESSION_NONE`] or [`COMPRESSION_ZLIB`].
+    /// [`COMPRESSION_NONE`], [`COMPRESSION_ZLIB`] or [`COMPRESSION_LZ4`].
     pub compression: u8,
     /// What the entry holds ([`KIND_SHADER`], [`KIND_PIPELINE`], ...).
     pub kind: u8,
@@ -592,9 +595,10 @@ pub fn validate_entries(entries: &[PakEntry], file_len: u64) -> Result<(), PakEr
 /// Decompresses a stored payload into `out` (cleared first).
 ///
 /// For [`COMPRESSION_NONE`] the stored bytes are the payload. For
-/// [`COMPRESSION_ZLIB`] the declared [`PakEntry::raw_size`] bounds the output
-/// buffer before the decompressor runs: the stored stream is unverified input
-/// and must never drive an unbounded allocation.
+/// [`COMPRESSION_ZLIB`] and [`COMPRESSION_LZ4`] the declared
+/// [`PakEntry::raw_size`] bounds the output buffer before the decompressor
+/// runs: the stored stream is unverified input and must never drive an
+/// unbounded allocation.
 pub fn decode_entry(entry: &PakEntry, stored: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
     out.clear();
     match entry.compression {
@@ -607,6 +611,23 @@ pub fn decode_entry(entry: &PakEntry, stored: &[u8], out: &mut Vec<u8>) -> Resul
                 ));
             }
             out.extend_from_slice(stored);
+        }
+        COMPRESSION_LZ4 => {
+            out.resize(entry.raw_size as usize, 0);
+            match lz4_flex::block::decompress_into(stored, out) {
+                Ok(written) if written == entry.raw_size as usize => {}
+                Ok(written) => {
+                    out.clear();
+                    return Err(format!(
+                        "LZ4 block wrote {written} bytes, the entry declares {}",
+                        entry.raw_size
+                    ));
+                }
+                Err(e) => {
+                    out.clear();
+                    return Err(format!("LZ4 block rejected: {e}"));
+                }
+            }
         }
         COMPRESSION_ZLIB => {
             out.resize(entry.raw_size as usize, 0);
@@ -803,6 +824,36 @@ mod tests {
 
         // Malformed bytes are refused too.
         assert!(decode_entry(&entry, b"not a zlib stream", &mut out).is_err());
+    }
+
+    #[test]
+    fn lz4_entries_decode_and_a_truncated_block_is_rejected() {
+        let raw = b"the quick brown fox jumps over the lazy dog".repeat(8);
+        let mut stored = vec![0u8; lz4_flex::block::get_maximum_output_size(raw.len())];
+        let written = lz4_flex::block::compress_into(&raw, &mut stored).unwrap();
+        stored.truncate(written);
+        let entry = PakEntry {
+            stored_size: stored.len() as u32,
+            raw_size: raw.len() as u32,
+            compression: COMPRESSION_LZ4,
+            ..PakEntry::default()
+        };
+        let mut out = Vec::new();
+        decode_entry(&entry, &stored, &mut out).unwrap();
+        assert_eq!(out, raw);
+
+        // A size the block does not fill is refused.
+        let lying = PakEntry {
+            raw_size: raw.len() as u32 + 1,
+            ..entry
+        };
+        assert!(decode_entry(&lying, &stored, &mut out).is_err());
+        assert!(out.is_empty());
+
+        // Malformed bytes are refused too.
+        stored.truncate(stored.len() / 2);
+        assert!(decode_entry(&entry, &stored, &mut out).is_err());
+        assert!(out.is_empty());
     }
 
     #[test]

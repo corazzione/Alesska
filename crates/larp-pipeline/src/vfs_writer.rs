@@ -33,7 +33,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::pak_format::{
-    COMPRESSION_NONE, COMPRESSION_ZLIB, FOOTER_SIZE, HEADER_SIZE, PakEntry, PakError, PakFooter,
+    COMPRESSION_LZ4, COMPRESSION_NONE, COMPRESSION_ZLIB, FOOTER_SIZE, HEADER_SIZE, PakEntry,
+    PakError, PakFooter,
     align_up_64, header_bytes, payload_crc32, serialize_toc,
 };
 
@@ -519,11 +520,35 @@ fn write_padding(file: &mut File, len: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The stored form of one payload: zlib when that shrinks it, else as-is.
+/// The stored form of one payload: LZ4 when that shrinks it, else zlib when
+/// that shrinks it, else as-is. LZ4 is the primary codec; zlib stays for the
+/// payloads it cannot shrink and for entries written by earlier builds.
 fn compress_payload(payload: &[u8]) -> (Vec<u8>, u8) {
     if payload.is_empty() {
         return (Vec::new(), COMPRESSION_NONE);
     }
+    if let Some(stored) = lz4_payload(payload) {
+        return (stored, COMPRESSION_LZ4);
+    }
+    if let Some(stored) = zlib_payload(payload) {
+        return (stored, COMPRESSION_ZLIB);
+    }
+    (payload.to_vec(), COMPRESSION_NONE)
+}
+
+/// The payload as an LZ4 block, when that is smaller.
+fn lz4_payload(payload: &[u8]) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; lz4_flex::block::get_maximum_output_size(payload.len())];
+    let written = lz4_flex::block::compress_into(payload, &mut out).ok()?;
+    if written >= payload.len() {
+        return None;
+    }
+    out.truncate(written);
+    Some(out)
+}
+
+/// The payload as a zlib stream, when that is smaller.
+fn zlib_payload(payload: &[u8]) -> Option<Vec<u8>> {
     let bound = zlib_rs::compress_bound(payload.len());
     let mut out = vec![0u8; bound];
     let config = zlib_rs::DeflateConfig::default();
@@ -531,16 +556,15 @@ fn compress_payload(payload: &[u8]) -> (Vec<u8>, u8) {
         let (written, code) = zlib_rs::compress_slice(&mut out, payload, config);
         (written.len(), code)
     };
-    if matches!(
+    if !matches!(
         code,
         zlib_rs::ReturnCode::Ok | zlib_rs::ReturnCode::StreamEnd
-    ) && written_len < payload.len()
+    ) || written_len >= payload.len()
     {
-        out.truncate(written_len);
-        (out, COMPRESSION_ZLIB)
-    } else {
-        (payload.to_vec(), COMPRESSION_NONE)
+        return None;
     }
+    out.truncate(written_len);
+    Some(out)
 }
 
 /// The writer thread's own state.
@@ -1003,8 +1027,9 @@ mod tests {
         let (stored, compression) = compress_payload(&noise);
         assert_eq!(compression, COMPRESSION_NONE);
         assert_eq!(stored, noise);
+        // LZ4 is the primary codec.
         let (stored, compression) = compress_payload(&vec![0u8; 4096]);
-        assert_eq!(compression, COMPRESSION_ZLIB);
+        assert_eq!(compression, COMPRESSION_LZ4);
         assert!(stored.len() < 4096);
     }
 }
