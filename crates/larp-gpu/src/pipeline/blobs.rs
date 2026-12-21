@@ -47,7 +47,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
-    AtomicU64, AtomicUsize,
+    AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::mpsc::{Sender, channel};
@@ -403,6 +403,141 @@ pub(crate) fn flush_pak() -> usize {
     match pak() {
         Some(store) if store.is_writable() => usize::from(store.flush().is_ok()),
         _ => 0,
+    }
+}
+
+/// Starts importing the loose entries into `blobs.pak` in the background,
+/// removing each file once its entry is on disk. At most once per process,
+/// and never without a writable pack.
+pub(crate) fn spawn_import() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    let Some(store) = pak() else { return };
+    if !store.is_writable() || STARTED.swap(true, AcqRel) {
+        return;
+    }
+    let Some(dir) = entries() else { return };
+    let dir = dir.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("larp-blob-import".into())
+        .spawn(move || {
+            let removed = import_into(&dir, store);
+            if removed > 0 {
+                tracing::info!(removed, "pipeline blobs: imported the old entries into the VFS pack");
+            }
+        });
+}
+
+/// Entries imported between flushes.
+const IMPORT_BATCH: usize = 128;
+
+/// Moves the loose blob files in `dir` into `pak`, batched. A file is
+/// removed only after a flush and a read-back of the same payload; anything
+/// uncertain stays for the ordinary read path.
+fn import_into(dir: &Path, pak: &VfsStore) -> usize {
+    let Ok(shards) = std::fs::read_dir(dir) else { return 0 };
+    let mut batch: Vec<(u64, [u64; 2], PathBuf, [u8; 16])> = Vec::with_capacity(IMPORT_BATCH);
+    let mut removed = 0usize;
+    let mut failed = false;
+    for shard in shards.flatten() {
+        if !shard.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let prefix = shard.file_name();
+        let Some(prefix) = prefix.to_str().filter(|p| is_shard_name(p)) else {
+            continue;
+        };
+        let Ok(entries) = std::fs::read_dir(shard.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let rest = entry.file_name();
+            let Some(rest) = rest.to_str().filter(|r| is_entry_name(r)) else {
+                continue;
+            };
+            let name = format!("{prefix}{rest}");
+            let Some((key, meta)) = key_meta(&name) else {
+                continue;
+            };
+            let path = entry.path();
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if validated_payload(&bytes).is_none() {
+                // A short or damaged loose entry cannot be removed on the
+                // strength of an import.
+                continue;
+            }
+            // The pack stores the whole record (header and payload): hash the
+            // same bytes that will be read back.
+            let digest = *blake3::hash(&bytes).as_bytes();
+            if pak.insert(key, meta, KIND_PIPELINE, bytes).is_err() {
+                failed = true;
+                break;
+            }
+            batch.push((key, meta, path, digest[..16].try_into().expect("16 bytes")));
+            if batch.len() >= IMPORT_BATCH {
+                match settle(pak, &mut batch) {
+                    Ok(n) => removed += n,
+                    Err(()) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if failed {
+            break;
+        }
+    }
+    if !failed {
+        removed += settle(pak, &mut batch).unwrap_or(0);
+    }
+    remove_empty_shards(dir);
+    removed
+}
+
+/// Flushes `pak`, removes the files whose entry reads back with the same
+/// payload, and returns how many were removed. On a flush failure the batch
+/// is kept for a later attempt.
+fn settle(pak: &VfsStore, batch: &mut Vec<(u64, [u64; 2], PathBuf, [u8; 16])>) -> Result<usize, ()> {
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    pak.flush().map_err(|_| ())?;
+    let mut removed = 0;
+    for (key, meta, path, digest) in std::mem::take(batch) {
+        let same = pak
+            .get(key, meta)
+            .is_ok_and(|found| found.is_some_and(|bytes| blake3::hash(&bytes).as_bytes()[..16] == digest));
+        if same && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// A shard directory's name: two hex digits.
+fn is_shard_name(name: &str) -> bool {
+    name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// An entry file's name below its shard: the other 30 hex digits.
+fn is_entry_name(name: &str) -> bool {
+    name.len() == 30 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Removes the shard directories left empty by an import.
+fn remove_empty_shards(dir: &Path) {
+    let Ok(shards) = std::fs::read_dir(dir) else { return };
+    for shard in shards.flatten() {
+        if shard.file_type().is_ok_and(|kind| kind.is_dir())
+            && shard.file_name().to_str().is_some_and(is_shard_name)
+        {
+            let _ = std::fs::remove_dir(shard.path());
+        }
     }
 }
 
@@ -1857,5 +1992,42 @@ mod tests {
         assert!(stopped, "the writer stops once its senders are gone");
         assert_eq!(gate.queued(), 0);
         assert!(peak.load(Relaxed) <= 8 * 1024, "never more queued than the cap");
+    }
+
+    #[test]
+    fn the_import_moves_loose_entries_into_the_pak_and_removes_them() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("larp-blob-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("blobs");
+        std::fs::create_dir_all(&dir)?;
+        let pak = VfsStore::open(dir.join("blobs.pak")).unwrap();
+
+        let mut names = Vec::new();
+        for i in 0..(IMPORT_BATCH + 4) as u32 {
+            let name = format!("{i:032x}");
+            let path = path_of(&dir, &name);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(&path, record(format!("blob {i}").as_bytes()))?;
+            names.push(name);
+        }
+        // A file that is not a valid entry stays: an import cannot vouch for it.
+        let damaged = path_of(&dir, "ffffffffffffffffffffffffffffffff");
+        std::fs::create_dir_all(damaged.parent().unwrap())?;
+        std::fs::write(&damaged, b"short")?;
+
+        assert_eq!(import_into(&dir, &pak), names.len());
+        for (i, name) in names.iter().enumerate() {
+            assert!(!path_of(&dir, name).exists(), "{name} was removed");
+            let (key, meta) = key_meta(name).unwrap();
+            let bytes = pak.get(key, meta).unwrap().unwrap();
+            assert_eq!(validated_payload(&bytes), Some(format!("blob {i}").as_bytes()));
+        }
+        assert!(damaged.exists(), "a damaged entry is kept");
+        assert!(dir.join("ff").exists(), "its shard is not removed");
+        assert!(!dir.join("00").exists(), "the emptied shard is removed");
+
+        drop(pak);
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
     }
 }

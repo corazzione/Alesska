@@ -238,6 +238,14 @@ pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
 pub fn flush_caches() -> usize {
     shader_cache::flush_shader_caches() + pipeline::flush_caches()
 }
+
+/// Imports the loose entry files of the earlier cache layout into the VFS
+/// packs in the background. Each old file is removed only after its entry is
+/// on disk and reads back. Safe to call more than once.
+pub fn import_legacy_caches() {
+    shader_cache::spawn_import();
+    pipeline::import_legacy_blobs();
+}
 pub use watch::{
     ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
     title_memory_remapping,

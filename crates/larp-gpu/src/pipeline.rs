@@ -2891,6 +2891,11 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
 }
 
+/// Starts importing the loose pipeline entries into `blobs.pak`.
+pub(crate) fn import_legacy_blobs() {
+    blobs::spawn_import();
+}
+
 /// Pushes the pipeline caches' queued entries to disk, for the end of a run.
 pub fn flush_caches() -> usize {
     blobs::flush_pak()

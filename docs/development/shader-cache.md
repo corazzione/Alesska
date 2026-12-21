@@ -34,10 +34,13 @@ read it read-only). A container without an intact footer is recovered to its
 previous footer, never truncated, and compacted when dead space passes a
 quarter of the file.
 
-The sharded entry files of earlier builds stay readable and are never
-renamed or deleted: a miss in `shader.pak` falls back to them and backfills
-the pack without blocking the reader. `LARP_VFS=0` keeps the entry files
-instead of the shader pack.
+The sharded entry files of earlier builds stay readable until they are
+imported: at startup, in the background, the pack's writer imports them in
+batches, and removes a file only after its entry was flushed and read back
+with the same bytes. A damaged file, a read-only pack (another process owns
+the writer) or a failed read-back keeps the file for the next run, and the
+read path still falls back to it. `LARP_VFS=0` keeps the entry files instead
+of the shader pack.
 
 ## Before requesting a human playtest
 

@@ -160,6 +160,71 @@ impl Disk {
             _ => 0,
         }
     }
+
+    /// Imports every loose entry file into the pack and removes each file
+    /// only after its entry was flushed and read back. Returns how many
+    /// files were removed.
+    fn import_legacy(&self) -> usize {
+        match (&self.pak, &self.files) {
+            (Some(pak), Some(files)) if pak.is_writable() => import_into(pak, files),
+            _ => 0,
+        }
+    }
+}
+
+/// Entries imported between flushes.
+const IMPORT_BATCH: usize = 256;
+
+/// Moves `files`' entries into `pak`, batched. A file is removed only after a
+/// flush and a read-back of the same bytes; anything uncertain stays.
+fn import_into(pak: &VfsStore, files: &Cache) -> usize {
+    let mut batch: Vec<(CacheKey, PathBuf, [u8; 16])> = Vec::with_capacity(IMPORT_BATCH);
+    let mut removed = 0usize;
+    let mut failed = false;
+    let _ = files.for_each_entry(|key, path| {
+        let Ok(bytes) = std::fs::read(path) else { return Ok(true) };
+        let digest = *blake3::hash(&bytes).as_bytes();
+        if pak.insert(pak_key(&key), pak_meta(&key), KIND_SHADER, bytes).is_err() {
+            failed = true;
+            return Ok(false);
+        }
+        batch.push((key, path.to_path_buf(), digest[..16].try_into().expect("16 bytes")));
+        if batch.len() >= IMPORT_BATCH {
+            match settle(pak, &mut batch) {
+                Ok(n) => removed += n,
+                Err(()) => {
+                    failed = true;
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    });
+    if !failed {
+        removed += settle(pak, &mut batch).unwrap_or(0);
+    }
+    files.remove_empty_shards();
+    removed
+}
+
+/// Flushes `pak`, removes the files whose entry reads back with the same
+/// bytes, and returns how many were removed. On a flush failure the batch is
+/// kept for a later attempt.
+fn settle(pak: &VfsStore, batch: &mut Vec<(CacheKey, PathBuf, [u8; 16])>) -> Result<usize, ()> {
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    pak.flush().map_err(|_| ())?;
+    let mut removed = 0;
+    for (key, path, digest) in std::mem::take(batch) {
+        let same = pak
+            .get(pak_key(&key), pak_meta(&key))
+            .is_ok_and(|found| found.is_some_and(|bytes| blake3::hash(&bytes).as_bytes()[..16] == digest));
+        if same && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// The pack's `u64` key: the first word of the entry key's digest. A collision
@@ -182,6 +247,29 @@ fn pak_meta(key: &CacheKey) -> [u64; 2] {
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
     CACHE.open(dir);
+}
+
+/// Starts importing the loose entry files into the pack in the background,
+/// then removes each file once its entry is on disk. Does nothing without a
+/// writable pack, and at most once per process.
+pub(crate) fn spawn_import() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    let Some(disk) = CACHE.disk.get().map(|opened| opened.cache.clone()) else {
+        return;
+    };
+    if disk.pak.as_ref().is_none_or(|pak| !pak.is_writable())
+        || STARTED.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("larp-shader-import".into())
+        .spawn(move || {
+            let removed = disk.import_legacy();
+            if removed > 0 {
+                tracing::info!(removed, "shader cache: imported the old entry files into the VFS pack");
+            }
+        });
 }
 
 /// Whether the VFS pack is used instead of the entry files: the default.
@@ -1735,6 +1823,53 @@ mod tests {
         assert_eq!(store.get(key, pak_meta(&legacy_key)).unwrap(), Some(encode(&legacy_key, &shader())));
 
         drop(cache);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_import_moves_legacy_files_into_the_pak_and_removes_them() {
+        let root = std::env::temp_dir().join(format!("larp-shader-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let files = Cache::open(root.clone()).unwrap();
+        let store = Arc::new(VfsStore::open(root.join("shader.pak")).unwrap());
+        let disk = Disk { pak: Some(store.clone()), files: Some(files.clone()) };
+
+        let mut keys = Vec::new();
+        for i in 0..(IMPORT_BATCH + 8) as u32 {
+            let key = CacheKey::for_version("shader.dxil", 9, &i.to_le_bytes());
+            files.store(&key, &encode(&key, &shader())).unwrap();
+            keys.push(key);
+        }
+        assert_eq!(disk.import_legacy(), keys.len());
+        for key in &keys {
+            assert!(!files.path_for(key).exists(), "the imported file was removed");
+            assert_eq!(
+                store.get(pak_key(key), pak_meta(key)).unwrap(),
+                Some(encode(key, &shader()))
+            );
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_import_keeps_legacy_files_when_the_pack_is_read_only() {
+        let root = std::env::temp_dir().join(format!("larp-shader-import-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let files = Cache::open(root.clone()).unwrap();
+        let writer = VfsStore::open(root.join("shader.pak")).unwrap();
+        let reader = VfsStore::open(root.join("shader.pak")).unwrap();
+        assert!(!reader.is_writable(), "the second handle is read-only");
+        let disk = Disk { pak: Some(Arc::new(reader)), files: Some(files.clone()) };
+
+        let key = CacheKey::for_version("shader.dxil", 9, b"kept");
+        files.store(&key, b"legacy").unwrap();
+        assert_eq!(disk.import_legacy(), 0);
+        assert!(files.path_for(&key).exists(), "nothing was removed");
+
+        drop(writer);
         let _ = std::fs::remove_dir_all(&root);
     }
 

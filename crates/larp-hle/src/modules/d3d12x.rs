@@ -52,6 +52,7 @@ fn host_gpu_failed(what: &str) -> ! {
 pub fn use_shader_cache(dir: std::path::PathBuf) {
     larp_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
     larp_gpu::shader_cache::use_shader_cache(dir);
+    larp_gpu::import_legacy_caches();
 }
 
 pub use larp_gpu::{card_wait_standing, notices_from};

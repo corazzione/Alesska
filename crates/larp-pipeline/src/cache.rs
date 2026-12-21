@@ -32,6 +32,11 @@ impl CacheKey {
     pub fn to_hex(&self) -> String {
         self.0.to_hex().to_string()
     }
+
+    /// Parses the 64 hex digits of a stored entry's path back into its key.
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        blake3::Hash::from_hex(hex).ok().map(CacheKey)
+    }
 }
 
 /// Content-addressed store under the user's cache directory.
@@ -98,6 +103,67 @@ impl Cache {
         }
         Ok(())
     }
+
+    /// Visits every entry file of the loose layout (`<2 hex>/<62 hex>`) with
+    /// its key, in shard order.
+    ///
+    /// Temporary files and names outside the layout are skipped. Stops when
+    /// `visit` returns `false` or an error.
+    pub fn for_each_entry(
+        &self,
+        mut visit: impl FnMut(CacheKey, &Path) -> std::io::Result<bool>,
+    ) -> Result<()> {
+        for shard in std::fs::read_dir(&self.root)? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            let prefix = shard.file_name();
+            let Some(prefix) = prefix.to_str().filter(|p| is_shard_name(p)) else {
+                continue;
+            };
+            for entry in std::fs::read_dir(shard.path())? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(rest) = name.to_str().filter(|r| is_entry_name(r)) else {
+                    continue;
+                };
+                let Some(key) = CacheKey::from_hex(&format!("{prefix}{rest}")) else {
+                    continue;
+                };
+                if !visit(key, &entry.path())? {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the shard directories of the loose layout that are now empty.
+    pub fn remove_empty_shards(&self) {
+        let Ok(shards) = std::fs::read_dir(&self.root) else { return };
+        for shard in shards.flatten() {
+            if shard.file_type().is_ok_and(|kind| kind.is_dir())
+                && shard.file_name().to_str().is_some_and(is_shard_name)
+            {
+                // Fails, leaving the directory, when it is not empty.
+                let _ = std::fs::remove_dir(shard.path());
+            }
+        }
+    }
+}
+
+/// A shard directory's name: two hex digits.
+fn is_shard_name(name: &str) -> bool {
+    name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// An entry file's name below its shard: the other 62 hex digits.
+fn is_entry_name(name: &str) -> bool {
+    name.len() == 62 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn tempfile_in(dir: &Path) -> PathBuf {
@@ -336,5 +402,37 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("larp-cache-test-refused");
         assert!(Cache::open(&root).is_err());
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn the_loose_layout_walks_and_cleans_up_after_an_import() {
+        let scratch = Scratch::new("walk");
+        let cache = Cache::open(&scratch.0).unwrap();
+        let key = CacheKey::for_version("walk", 1, b"input");
+        cache.store(&key, b"output").unwrap();
+        let shard = cache.path_for(&key).parent().unwrap().to_path_buf();
+        // Neither a temporary file nor a foreign directory is an entry.
+        std::fs::write(shard.join(".tmp-1-0"), b"partial").unwrap();
+        std::fs::create_dir(scratch.0.join("not-hex")).unwrap();
+        std::fs::write(scratch.0.join("not-hex").join("file"), b"x").unwrap();
+
+        let mut seen = Vec::new();
+        cache
+            .for_each_entry(|key, path| {
+                seen.push((key, std::fs::read(path)?));
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(seen, vec![(key, b"output".to_vec())]);
+        assert_eq!(CacheKey::from_hex(&key.to_hex()), Some(key));
+        assert_eq!(CacheKey::from_hex("zz"), None);
+
+        cache.remove_empty_shards();
+        assert!(shard.exists(), "a shard holding an entry stays");
+        std::fs::remove_file(shard.join(".tmp-1-0")).unwrap();
+        std::fs::remove_file(cache.path_for(&key)).unwrap();
+        cache.remove_empty_shards();
+        assert!(!shard.exists(), "an empty shard is removed");
+        assert!(scratch.0.join("not-hex").exists(), "only shard names are removed");
     }
 }
