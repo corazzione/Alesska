@@ -57,14 +57,109 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // The APU heap.
 
+/// Page-striped pin synchronization so unrelated voices and mixer notifications
+/// sharing the title's single >=32 MiB audio heap `Block` do not contend on one
+/// mutex. Every multi-stripe operation locks stripes in strictly ascending index
+/// order to guarantee deadlock freedom.
+const INPUT_STRIPES: usize = 64;
+const INPUT_STRIPE_SHIFT: usize = 12;
+
+#[cfg(test)]
+#[inline]
+fn stripe_of(addr: usize) -> usize {
+    (addr >> INPUT_STRIPE_SHIFT) & (INPUT_STRIPES - 1)
+}
+
+/// Computes the sorted unique stripe indices intersecting `[start, end)`.
+fn stripes_for_range(start: usize, end: usize) -> ([u8; INPUT_STRIPES], usize) {
+    let mut out = [0u8; INPUT_STRIPES];
+    if start >= end {
+        return (out, 0);
+    }
+    let first = start >> INPUT_STRIPE_SHIFT;
+    let last = (end - 1) >> INPUT_STRIPE_SHIFT;
+    let pages = last - first + 1;
+    if pages >= INPUT_STRIPES {
+        for i in 0..INPUT_STRIPES {
+            out[i] = i as u8;
+        }
+        return (out, INPUT_STRIPES);
+    }
+    let mut mask = 0u64;
+    for page in first..=last {
+        mask |= 1u64 << (page & (INPUT_STRIPES - 1));
+    }
+    let mut n = 0;
+    while mask != 0 {
+        let bit = mask.trailing_zeros() as u8;
+        out[n] = bit;
+        n += 1;
+        mask &= mask - 1;
+    }
+    (out, n)
+}
+
+/// Bumped whenever `HEAP` allocates or frees a block, letting hot voice ring
+/// writes skip two `BTreeMap` lookups under `HEAP.read()` when unchanged.
+static HEAP_GEN: AtomicU64 = AtomicU64::new(1);
+
 struct Block {
     host: usize,
     size: usize,
     apu: u32,
     layout: Layout,
-    /// Pinned packet ranges. Also serializes short writes to this allocation
-    /// with pin registration and with each other, even for aliased rings.
-    inputs: Mutex<Vec<Range<usize>>>,
+    /// Pinned packet ranges partitioned by 4 KiB page stripe. Also serializes
+    /// short writes to intersecting pages with pin registration and with each
+    /// other, even for aliased rings.
+    inputs: [Mutex<Vec<Range<usize>>>; INPUT_STRIPES],
+}
+
+impl Block {
+    fn new(host: usize, size: usize, apu: u32, layout: Layout) -> Self {
+        Self {
+            host,
+            size,
+            apu,
+            layout,
+            inputs: std::array::from_fn(|_| Mutex::new(Vec::new())),
+        }
+    }
+
+    fn with_writable_at<T>(
+        &self,
+        offset: usize,
+        len: usize,
+        writer: Writer,
+        write: impl FnOnce(*mut u8) -> T,
+    ) -> Option<T> {
+        let start = self.host + offset;
+        let end = start.checked_add(len)?;
+        let (stripes, count) = stripes_for_range(start, end);
+        // Fast path: 1 stripe (every 4-byte notification and almost every 256-byte ring).
+        if count == 1 {
+            let s = stripes[0] as usize;
+            let guard = match writer {
+                Writer::Mixer => self.inputs[s].try_lock().ok()?,
+                Writer::Decoder | Writer::Notification => lock(&self.inputs[s]),
+            };
+            if guard.iter().any(|r| r.start < end && start < r.end) {
+                return None;
+            }
+            return Some(write(start as *mut u8));
+        }
+        let mut guards = Vec::with_capacity(count);
+        for &s in &stripes[..count] {
+            let guard = match writer {
+                Writer::Mixer => self.inputs[s as usize].try_lock().ok()?,
+                Writer::Decoder | Writer::Notification => lock(&self.inputs[s as usize]),
+            };
+            if guard.iter().any(|r| r.start < end && start < r.end) {
+                return None;
+            }
+            guards.push(guard);
+        }
+        Some(write(start as *mut u8))
+    }
 }
 
 impl Drop for Block {
@@ -89,9 +184,13 @@ impl Input {
         let heap = HEAP.read().unwrap_or_else(|e| e.into_inner());
         let (block, offset) = heap.lookup(apu, len)?;
         let start = block.host + offset;
+        let end = start + len;
         let block = Arc::clone(block);
-        let range = start..start + len;
-        lock(&block.inputs).push(range.clone());
+        let range = start..end;
+        let (stripes, count) = stripes_for_range(start, end);
+        for &s in &stripes[..count] {
+            lock(&block.inputs[s as usize]).push(range.clone());
+        }
         Some(Self { block, range })
     }
 
@@ -104,10 +203,13 @@ impl Input {
 
 impl Drop for Input {
     fn drop(&mut self) {
-        let mut inputs = lock(&self.block.inputs);
-        // Two decoders can hold identical ranges. Remove just one pin.
-        let index = inputs.iter().position(|r| *r == self.range).unwrap();
-        inputs.swap_remove(index);
+        let (stripes, count) = stripes_for_range(self.range.start, self.range.end);
+        for &s in &stripes[..count] {
+            let mut inputs = lock(&self.block.inputs[s as usize]);
+            // Two decoders can hold identical ranges. Remove just one pin.
+            let index = inputs.iter().position(|r| *r == self.range).unwrap();
+            inputs.swap_remove(index);
+        }
     }
 }
 
@@ -153,15 +255,7 @@ impl Heap {
         write: impl FnOnce(*mut u8) -> T,
     ) -> Option<T> {
         let (block, offset) = self.lookup(apu, len)?;
-        let start = block.host + offset;
-        let inputs = match writer {
-            Writer::Mixer => block.inputs.try_lock().ok()?,
-            Writer::Decoder | Writer::Notification => lock(&block.inputs),
-        };
-        if inputs.iter().any(|r| r.start < start + len && start < r.end) {
-            return None;
-        }
-        Some(write(start as *mut u8))
+        block.with_writable_at(offset, len, writer, write)
     }
 
     fn notify(&self, apu: u32) -> bool {
@@ -223,15 +317,10 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
         heap.give_back(apu, apu + bytes);
         return None;
     }
-    let block = Arc::new(Block {
-        host: ptr as usize,
-        size,
-        apu,
-        layout,
-        inputs: Mutex::new(Vec::new()),
-    });
+    let block = Arc::new(Block::new(ptr as usize, size, apu, layout));
     heap.blocks.insert(block.host, block);
     heap.by_apu.insert(apu, ptr as usize);
+    HEAP_GEN.fetch_add(1, Ordering::Release);
     drop(heap);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
@@ -248,6 +337,7 @@ fn heap_free(ptr: *mut u8) {
     };
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
+    HEAP_GEN.fetch_add(1, Ordering::Release);
     drop(heap);
     drop(block);
 }
@@ -536,6 +626,10 @@ struct Voice {
     ended: bool,
     /// First observation of both inputs empty, while keeping the decoder warm.
     dry_since: Option<Instant>,
+    /// Cached `(heap_gen, ring_apu, ring_bytes, block, offset)` avoiding two
+    /// `BTreeMap` lookups on every 256-byte ring block write while `HEAP_GEN`
+    /// is unchanged.
+    ring_cache: Option<(u64, u32, usize, Arc<Block>, usize)>,
     trace: Trace,
 }
 
@@ -553,6 +647,7 @@ impl Voice {
             skip,
             ended: false,
             dry_since: None,
+            ring_cache: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -1051,11 +1146,19 @@ fn step_tuned(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Take
             empty_steps = 0;
         }
     }
-    let Some(write) = fill_block(context, voice, Writer::Decoder) else {
+    let Some(first_write) = fill_block(context, voice, Writer::Decoder) else {
         return busy;
     };
     let _ring = lock(ring);
-    publish(context, write);
+    publish(context, first_write);
+    // Drain additional already-decoded full blocks into remaining ring room
+    // without extra decode steps, cutting per-block pass overhead.
+    while voice.pcm.len() >= SAMPLES_PER_BLOCK {
+        let Some(next_write) = fill_block(context, voice, Writer::Decoder) else {
+            break;
+        };
+        publish(context, next_write);
+    }
     true
 }
 
@@ -1092,9 +1195,21 @@ fn fill_block(context: Context, voice: &mut Voice, writer: Writer) -> Option<u32
         Writer::Mixer => HEAP.try_read().ok()?,
         Writer::Decoder | Writer::Notification => HEAP.read().unwrap_or_else(|e| e.into_inner()),
     };
+    let ring_apu = context.get(7);
+    let ring_bytes = size as usize * BLOCK_BYTES;
+    let heap_gen = HEAP_GEN.load(Ordering::Acquire);
+    let cached_hit = matches!(
+        &voice.ring_cache,
+        Some((g, a, len, _, _)) if *g == heap_gen && *a == ring_apu && *len == ring_bytes
+    );
+    if !cached_hit {
+        let (block, offset) = heap.lookup(ring_apu, ring_bytes)?;
+        voice.ring_cache = Some((heap_gen, ring_apu, ring_bytes, Arc::clone(block), offset));
+    }
+    let (_, _, _, block, offset) = voice.ring_cache.as_ref()?;
     // Check the entire ring against its original allocation. A later block
     // must never land in a different allocation even if it is adjacent.
-    heap.with_writable(context.get(7), size as usize * BLOCK_BYTES, writer, |ring| {
+    block.with_writable_at(*offset, ring_bytes, writer, |ring| {
         // SAFETY: write < size and the entire ring is mapped and protected
         // from pins and writes. The two private slices total at most one
         // block. Only an ended voice can have a short final block.
@@ -1483,10 +1598,12 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
-    static SEEN: Mutex<u64> = Mutex::new(0);
-    if command < 64 && *lock(&SEEN) & 1 << command == 0 {
-        *lock(&SEEN) |= 1 << command;
-        tracing::debug!(command, "audio coprocessor: first command of this kind");
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    if command < 64 {
+        let bit = 1u64 << command;
+        if SEEN.load(Ordering::Relaxed) & bit == 0 && SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            tracing::debug!(command, "audio coprocessor: first command of this kind");
+        }
     }
     let word = |at: usize| -> Option<u32> {
         // SAFETY: the command's data starts with these u32 fields.
@@ -1776,7 +1893,10 @@ mod tests {
             let (block, _) = heap.lookup(apu, BLOCK_BYTES).unwrap();
             heap.with_writable(apu, BLOCK_BYTES, Writer::Decoder, |_| {
                 // The pin registry must stay locked through the write itself.
-                assert!(matches!(block.inputs.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+                assert!(matches!(
+                    block.inputs[stripe_of(ptr as usize)].try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
                 assert!(heap.with_writable(apu, BLOCK_BYTES, Writer::Mixer, |_| ()).is_none());
                 assert!(heap.with_writable(other, BLOCK_BYTES, Writer::Mixer, |_| ()).is_some());
             })
@@ -1944,5 +2064,38 @@ mod tests {
         assert!(heap_range_fits(16, 16, 0));
         assert!(!heap_range_fits(16, 8, 9));
         assert!(!heap_range_fits(16, usize::MAX - 7, 16));
+    }
+
+    #[test]
+    fn striped_block_inputs_allow_disjoint_pages_and_exclude_overlapping_pins() {
+        let (ptr, apu) = heap_alloc(16 << 10, 4096).unwrap();
+        let page0 = apu;
+        let page1 = apu + 4096;
+        let page2 = apu + 8192;
+        {
+            let heap = HEAP.read().unwrap();
+            // A write on page 0 inside the same Block must not block a mixer write on page 1.
+            heap.with_writable(page0, BLOCK_BYTES, Writer::Decoder, |_| {
+                assert!(heap.with_writable(page0, BLOCK_BYTES, Writer::Mixer, |_| ()).is_none());
+                assert!(heap.with_writable(page1, BLOCK_BYTES, Writer::Mixer, |_| ()).is_some());
+            })
+            .unwrap();
+        }
+        // A multi-page pin across page 1..page 2 blocks writes touching either page, but not page 0.
+        // SAFETY: `page1..page1 + 5120` lies inside our live allocation.
+        let pin = unsafe { Input::pin(page1, 5120) }.unwrap();
+        {
+            let heap = HEAP.read().unwrap();
+            assert!(heap.with_writable(page0, BLOCK_BYTES, Writer::Mixer, |_| ()).is_some());
+            assert!(heap.with_writable(page1, BLOCK_BYTES, Writer::Mixer, |_| ()).is_none());
+            assert!(heap.with_writable(page2, BLOCK_BYTES, Writer::Mixer, |_| ()).is_none());
+        }
+        drop(pin);
+        {
+            let heap = HEAP.read().unwrap();
+            assert!(heap.with_writable(page1, BLOCK_BYTES, Writer::Mixer, |_| ()).is_some());
+            assert!(heap.with_writable(page2, BLOCK_BYTES, Writer::Mixer, |_| ()).is_some());
+        }
+        heap_free(ptr);
     }
 }
