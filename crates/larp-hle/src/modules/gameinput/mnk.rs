@@ -2786,6 +2786,7 @@ struct GameplayControls {
     blocked_triggers: [bool; 2],
     sprint_tap_release: bool,
     aircraft_native_yaw: bool,
+    bicycle: bool,
 }
 
 // Read from the original mask, so swaps and cycles cannot cascade.
@@ -2903,7 +2904,7 @@ fn eval_pad_at(
         .buttons
         .iter()
         .filter(|&&(vk, bit)| {
-            !(driving_buttons && lean_key(vk))
+            !(driving_buttons && lean_key(vk) && !(gameplay_controls.bicycle && bit == A))
                 && !(horn_active && vk == b.horn)
                 && !(handbrake_active && vk == b.handbrake)
                 && !(yaw_left_vk != 0 && vk == yaw_left_vk)
@@ -2984,6 +2985,7 @@ fn eval_pad_at(
     }
 
     if driving {
+        let mut pedal = 0.0;
         // W / S are gas / brake, Shift / Ctrl lean (left stick Y).
         // Speed prompts and radial categories use literal LT/RT. Keep W/S
         // available in both contexts without converting mouse clicks to fire.
@@ -3014,7 +3016,7 @@ fn eval_pad_at(
             // Mouse fire, other actions sharing a trigger and literal UI input stay independent.
             let mut digital = f32::from(u8::from(gas)).max(move_up);
             let mut pressure = 0.0;
-            if ramp.route.is_some() {
+            if ramp.route.is_some() && !gameplay_controls.bicycle {
                 let mouse = |vk| is_mouse_button(vk) || matches!(vk, WHEEL_UP | WHEEL_DOWN);
                 let mouse_gas = b.axes[5].iter().copied().any(|vk| mouse(vk) && held(vk))
                     || b.axes[1].iter().copied().any(|vk| matches!(vk, WHEEL_UP | WHEEL_DOWN) && vehicle_held(vk));
@@ -3030,15 +3032,22 @@ fn eval_pad_at(
                 );
                 digital = f32::from(u8::from(mouse_gas));
             }
+            // The title pedals bicycles with the left stick; tapping A goes faster.
+            if gameplay_controls.bicycle {
+                pedal = digital;
+                digital = 0.0;
+            }
             let (mapped, mut lt, mut rt) = gameplay_controls.route(
                 vehicle_actions,
                 f32::from(u8::from(brake)).max(move_down),
                 digital,
             );
-            match ramp.route {
-                Some((_, 9)) => lt = lt.max(pressure),
-                Some((_, 12)) => rt = rt.max(pressure),
-                _ => {}
+            if !gameplay_controls.bicycle {
+                match ramp.route {
+                    Some((_, 9)) => lt = lt.max(pressure),
+                    Some((_, 12)) => rt = rt.max(pressure),
+                    _ => {}
+                }
             }
             buttons |= mapped;
             left_trigger = lt;
@@ -3057,6 +3066,8 @@ fn eval_pad_at(
         // Shift/Ctrl are not held so scripted vehicle minigames keep W/S on Left Stick.
         left_y = if cinematic && lean == 0.0 {
             move_up - move_down
+        } else if lean == 0.0 {
+            pedal
         } else {
             lean
         };
@@ -3296,6 +3307,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let mut gameplay_controls = GameplayControls::default();
     gameplay_controls.aircraft_native_yaw = b.native_actions.enabled
         && seat == Seat::AircraftPilot && crate::native_actions::aircraft_yaw_bound();
+    gameplay_controls.bicycle = seat == Seat::Driver && crate::vehicle::on_bicycle();
     // Menus, quick navigation, F5 and physical pads retain their own icons.
     let route_driving = routes_driving(seat, in_world, radial_wheel, quick_nav, any_cinematic);
     let selected = if (on_foot && b.auto_pad_layout) || route_driving {
@@ -5697,6 +5709,24 @@ pub(crate) mod tests {
                 assert_eq!(caps.driving_label(layout.source(6)), Some(6));
             }
         }
+    }
+
+    #[test]
+    fn bicycles_pedal_with_w_and_brake_with_s() {
+        let b = parse(DEFAULT_BINDINGS_INI).unwrap();
+        let ride = |bicycle, keys: &[KeyState]| eval_pad(
+            &b, |vk| key_held(keys, vk), keys, Seat::Driver, false, false, UiMode::None,
+            PadState::default(), 0, [0.0; 2], GameplayControls { bicycle, ..Default::default() },
+        );
+        let w = ride(true, &[ks(b'W')]);
+        assert_eq!((w.right_trigger, w.left_y), (0.0, 1.0));
+        let s = ride(true, &[ks(b'S')]);
+        assert_eq!((s.left_trigger, s.left_y), (1.0, 0.0));
+        // Shift is A on foot: tapping it pedals faster.
+        assert_eq!(ride(true, &[ks(b'W'), ks(0xA0)]).buttons & A, A);
+        let motorbike = ride(false, &[ks(b'W'), ks(0xA0)]);
+        assert_eq!((motorbike.right_trigger, motorbike.buttons & A), (1.0, 0));
+        assert_eq!(ride(false, &[ks(b'W')]).left_y, 0.0);
     }
 
     #[test]
