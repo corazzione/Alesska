@@ -431,7 +431,9 @@ pub fn run(
     unsafe {
         let img_size = image.info().size_of_image as usize;
         larp_recomp::install_from_env(&hash, image.base(), img_size);
+        larp_recomp::tupdate::install(image.base(), img_size);
     }
+    crate::title_opt::install(&hash, image.base(), image.info());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

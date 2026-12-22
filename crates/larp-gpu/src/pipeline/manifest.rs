@@ -471,8 +471,21 @@ const RUNTIME_ONLY: &[&str] = &[
     // Window placement only. Resolution and HDR still count separately.
     "LARP_DISPLAY",
     "LARP_WINDOW_MEMORY",
-    // Pure-CPU title recompilation patch: no shader or pipeline changes.
+    // Pure-CPU title recompilation & runtime patch switches: no shader or pipeline changes.
     "LARP_RECOMP",
+    "LARP_CCD_SPLIT",
+    "LARP_OCCLUSION_AVX512",
+    "LARP_ANIM_LPT_PRIO",
+    "LARP_STREAM_BIT_TEST_OR",
+    "LARP_PSO_CACHE",
+    "LARP_PSO_CACHE_VERIFY",
+    "LARP_CAS_TO_LOCK_ADD",
+    "LARP_RAGE_REFCOUNT_PATCH",
+    "LARP_DIV4_PATCH",
+    "LARP_FAST_TANF",
+    "LARP_FAST_SCAN_4DA9EC0",
+    "LARP_RT_COLLECTOR_PREFETCH",
+    "LARP_FAST_SCAN_4D9D9F0",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP", "LARP_RECOMP_"];
@@ -2083,17 +2096,40 @@ mod tests {
 
     #[test]
     fn recomp_switches_preserve_blob_and_manifest_identity() {
-        assert!(RUNTIME_ONLY.contains(&"LARP_RECOMP"));
-        assert!(!affects_blobs(OsStr::new("LARP_RECOMP")));
+        for key in [
+            "LARP_RECOMP",
+            "LARP_CCD_SPLIT",
+            "LARP_OCCLUSION_AVX512",
+            "LARP_ANIM_LPT_PRIO",
+            "LARP_STREAM_BIT_TEST_OR",
+            "LARP_PSO_CACHE",
+            "LARP_PSO_CACHE_VERIFY",
+            "LARP_CAS_TO_LOCK_ADD",
+            "LARP_RAGE_REFCOUNT_PATCH",
+            "LARP_DIV4_PATCH",
+            "LARP_FAST_TANF",
+            "LARP_FAST_SCAN_4DA9EC0",
+            "LARP_RT_COLLECTOR_PREFETCH",
+            "LARP_FAST_SCAN_4D9D9F0",
+        ] {
+            assert!(RUNTIME_ONLY.contains(&key), "{key}");
+            assert!(!affects_blobs(OsStr::new(key)), "{key}");
+        }
         assert!(!affects_blobs(OsStr::new("LARP_RECOMP_SYNC")));
         assert!(!affects_blobs(OsStr::new("LARP_RECOMP_ALLOC")));
+        assert!(!affects_blobs(OsStr::new("LARP_RECOMP_OCCLUSION")));
+        assert!(!affects_blobs(OsStr::new("LARP_RECOMP_TUPDATE_OPT")));
         assert!(affects_blobs(OsStr::new("LARP_RECOMPX")));
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         let mut changed = base.clone();
         changed.env.extend(blob_env([
-            (OsString::from("LARP_RECOMP"), OsString::from("1")),
-            (OsString::from("LARP_RECOMP_SYNC"), OsString::from("0")),
+            (OsString::from("LARP_RECOMP"), OsString::from("occlusion")),
+            (OsString::from("LARP_CCD_SPLIT"), OsString::from("1")),
+            (OsString::from("LARP_OCCLUSION_AVX512"), OsString::from("1")),
+            (OsString::from("LARP_PSO_CACHE"), OsString::from("1")),
+            (OsString::from("LARP_CAS_TO_LOCK_ADD"), OsString::from("1")),
+            (OsString::from("LARP_RECOMP_TUPDATE_OPT"), OsString::from("1")),
         ].into_iter()));
         assert_eq!(base.identity(), changed.identity());
         assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));

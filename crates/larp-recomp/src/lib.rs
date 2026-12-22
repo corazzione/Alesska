@@ -18,6 +18,7 @@
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod alloc;
+pub mod bridge;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod core_rt;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -27,11 +28,15 @@ pub mod lod;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod lookup;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod occlusion;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod spatial;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod stream_gc;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod sync;
+#[cfg(windows)]
+pub mod tupdate;
 
 /// Placeholder kept for compatibility with the ported `sync.rs` module.
 pub struct RecompStats;
@@ -51,7 +56,9 @@ pub enum RecompStatus {
 }
 
 /// Which pure-CPU surgical recompilation subsystems are enabled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Only `occlusion` (the 4 large `CPreScanGraph` AVX-512/AVX2+FMA functions)
+/// defaults ON; the 8 small-function modules stay OFF unless opted in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     pub sync: bool,
     pub lookup: bool,
@@ -61,6 +68,23 @@ pub struct Config {
     pub core_rt: bool,
     pub jobs: bool,
     pub stream_gc: bool,
+    pub occlusion: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            sync: false,
+            lookup: false,
+            alloc: false,
+            lod: false,
+            spatial: false,
+            core_rt: false,
+            jobs: false,
+            stream_gc: false,
+            occlusion: true,
+        }
+    }
 }
 
 impl Config {
@@ -74,9 +98,10 @@ impl Config {
             || self.core_rt
             || self.jobs
             || self.stream_gc
+            || self.occlusion
     }
 
-    /// Parses master and per-subsystem flag strings. Default is all `false` when unset.
+    /// Parses master and per-subsystem flag strings. When unset, only `occlusion` is ON.
     #[allow(clippy::too_many_arguments)]
     pub fn parse(
         master: Option<&str>,
@@ -91,11 +116,16 @@ impl Config {
     ) -> Self {
         let mut cfg = Self::default();
         if let Some(spec) = master {
+            let mut saw_token = false;
             for part in spec
                 .split([',', ';', ' '])
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                if !saw_token {
+                    saw_token = true;
+                    cfg.occlusion = false;
+                }
                 match part.to_ascii_lowercase().as_str() {
                     "1" | "on" | "all" | "true" => {
                         cfg.sync = true;
@@ -106,9 +136,13 @@ impl Config {
                         cfg.core_rt = true;
                         cfg.jobs = true;
                         cfg.stream_gc = true;
+                        cfg.occlusion = true;
                     }
                     "0" | "off" | "false" | "none" => {
-                        cfg = Self::default();
+                        cfg = Self {
+                            occlusion: false,
+                            ..Self::default()
+                        };
                     }
                     "sync" | "locks" => cfg.sync = true,
                     "lookup" | "hash" => cfg.lookup = true,
@@ -118,6 +152,7 @@ impl Config {
                     "core" | "core_rt" => cfg.core_rt = true,
                     "jobs" => cfg.jobs = true,
                     "stream" | "stream_gc" => cfg.stream_gc = true,
+                    "occlusion" | "occ" => cfg.occlusion = true,
                     _ => {}
                 }
             }
@@ -150,10 +185,11 @@ impl Config {
     }
 
     /// Reads `LARP_RECOMP` (or `VICTORY_RECOMP`) and per-subsystem overrides.
-    /// Defaults to OFF when unset.
+    /// `occlusion` defaults ON unless `LARP_RECOMP=0`, `LARP_RECOMP_OCCLUSION=0`,
+    /// or `LARP_OCCLUSION_AVX512=0`.
     pub fn from_env() -> Self {
         let get_first = |keys: &[&str]| keys.iter().find_map(|k| std::env::var(k).ok());
-        Self::parse(
+        let mut cfg = Self::parse(
             get_first(&["LARP_RECOMP", "VICTORY_RECOMP"]).as_deref(),
             get_first(&["LARP_RECOMP_SYNC", "VICTORY_RECOMP_SYNC"]).as_deref(),
             get_first(&["LARP_RECOMP_LOOKUP", "VICTORY_RECOMP_LOOKUP"]).as_deref(),
@@ -175,7 +211,20 @@ impl Config {
                 "VICTORY_RECOMP_STREAM",
             ])
             .as_deref(),
-        )
+        );
+        if let Some(v) = get_first(&["LARP_RECOMP_OCCLUSION", "VICTORY_RECOMP_OCCLUSION"])
+            .as_deref()
+            .and_then(parse_bool)
+        {
+            cfg.occlusion = v;
+        }
+        if let Some(v) = get_first(&["LARP_OCCLUSION_AVX512"])
+            .as_deref()
+            .and_then(parse_bool)
+        {
+            cfg.occlusion = v;
+        }
+        cfg
     }
 }
 
@@ -198,6 +247,7 @@ pub struct Applied {
     pub core_rt_replaced: usize,
     pub jobs_replaced: usize,
     pub stream_gc_replaced: usize,
+    pub occlusion: usize,
 }
 
 impl Applied {
@@ -210,6 +260,7 @@ impl Applied {
             + self.core_rt_replaced
             + self.jobs_replaced
             + self.stream_gc_replaced
+            + self.occlusion
     }
 }
 
@@ -412,7 +463,10 @@ pub(crate) unsafe fn install_detour(
     };
     // SAFETY: verified >= 5 bytes inside mapped idle image.
     match unsafe { write_code_bytes(at, &jump) } {
-        Ok(()) => RecompStatus::Done,
+        Ok(()) => {
+            bridge::record_installed(target.offset);
+            RecompStatus::Done
+        }
         Err(why) => RecompStatus::Failed(why),
     }
 }
@@ -481,8 +535,16 @@ pub unsafe fn apply_with_config(base: usize, size: usize, cfg: Config) -> Applie
     if cfg.stream_gc {
         applied.stream_gc_replaced = unsafe { stream_gc::apply(base, size, &mut pool) };
     }
+    let mut occlusion_isa = "off";
+    if cfg.occlusion {
+        let (n, isa) = unsafe { occlusion::apply(base, size, &mut pool) };
+        applied.occlusion = n;
+        occlusion_isa = isa;
+    }
     tracing::info!(
         total = applied.total(),
+        occlusion = applied.occlusion,
+        occlusion_isa,
         sync = applied.sync_replaced,
         lookup = applied.lookup_replaced,
         alloc = applied.alloc_replaced,
@@ -507,11 +569,13 @@ mod tests {
 
     #[test]
     fn config_defaults_off() {
-        assert_eq!(
-            Config::parse(None, None, None, None, None, None, None, None, None),
-            Config::default()
-        );
-        assert!(!Config::default().any());
+        let def = Config::parse(None, None, None, None, None, None, None, None, None);
+        assert_eq!(def, Config::default());
+        assert!(def.occlusion);
+        assert!(def.any());
+        assert!(!def.sync && !def.lookup && !def.alloc && !def.lod && !def.spatial && !def.core_rt && !def.jobs && !def.stream_gc);
+        let off = Config::parse(Some("0"), None, None, None, None, None, None, None, None);
+        assert!(!off.any());
     }
 
     #[test]
@@ -525,6 +589,7 @@ mod tests {
         assert!(cfg.core_rt);
         assert!(cfg.jobs);
         assert!(cfg.stream_gc);
+        assert!(cfg.occlusion);
         assert!(cfg.any());
     }
 
@@ -609,10 +674,13 @@ mod tests {
     #[test]
     fn config_edge_cases_invalid_and_separators() {
         let empty = Config::parse(Some("   "), None, None, None, None, None, None, None, None);
-        assert!(!empty.any());
+        assert!(empty.occlusion);
 
         let unknown = Config::parse(Some("bogus,unknown"), None, None, None, None, None, None, None, None);
         assert!(!unknown.any());
+
+        let occ_only = Config::parse(Some("occlusion"), None, None, None, None, None, None, None, None);
+        assert!(occ_only.occlusion && !occ_only.sync && !occ_only.lookup);
 
         let reset = Config::parse(Some("all,0"), None, None, None, None, None, None, None, None);
         assert!(!reset.any());

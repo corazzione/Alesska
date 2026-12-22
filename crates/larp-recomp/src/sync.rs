@@ -39,6 +39,24 @@ pub const RWLOCK_REL_WRITE_RVA: usize = 0x046_5670;
 pub const RWLOCK_REL_SHARED_DIRECT_RVA: usize = 0x032_3580;
 pub const WAIT_GFX_FLUSH_RVA: usize = 0x003_7a50;
 
+/// Title code ranges covered by `sync` detours (for overlap tests with `tupdate`).
+#[cfg(test)]
+pub(crate) const TARGET_RANGES: &[(&str, usize, usize)] = &[
+    ("vic_CriticalSectionLock", CRIT_SECTION_LOCK_RVA, CRIT_SECTION_LOCK_RVA + 5),
+    ("SYNC_UnlockCriticalSection", CRIT_SECTION_UNLOCK_RVA, CRIT_SECTION_UNLOCK_RVA + 5),
+    ("vic_MpmcPriorityPop", MPMC_PRIORITY_POP_RVA, MPMC_PRIORITY_POP_RVA + 5),
+    ("SYNC_PushMpmcPriorityQueue", MPMC_PRIORITY_PUSH_RVA, MPMC_PRIORITY_PUSH_RVA + 5),
+    ("vic_MpmcDrainQueue", MPMC_DRAIN_QUEUE_RVA, MPMC_DRAIN_QUEUE_RVA + 5),
+    ("vic_MarkStreamingBit", MARK_STREAMING_BIT_RVA, MARK_STREAMING_BIT_RVA + 5),
+    ("vic_MarkStreamingBitRaw", MARK_STREAMING_RAW_RVA, MARK_STREAMING_RAW_RVA + 5),
+    ("SYNC_AcquireRwLockRead", RWLOCK_ACQ_READ_RVA, RWLOCK_ACQ_READ_RVA + 5),
+    ("SYNC_AcquireRwLockWrite", RWLOCK_ACQ_WRITE_RVA, RWLOCK_ACQ_WRITE_RVA + 5),
+    ("SYNC_UnlockRwLockRead", RWLOCK_REL_READ_RVA, RWLOCK_REL_READ_RVA + 5),
+    ("SYNC_UnlockRwLockWrite", RWLOCK_REL_WRITE_RVA, RWLOCK_REL_WRITE_RVA + 5),
+    ("SYNC_ReleaseSharedRwLockDirect", RWLOCK_REL_SHARED_DIRECT_RVA, RWLOCK_REL_SHARED_DIRECT_RVA + 5),
+    ("D3D12_WaitGfxFlushSyncSignal", WAIT_GFX_FLUSH_RVA, WAIT_GFX_FLUSH_RVA + 5),
+];
+
 const INIT_TLS_TID_RVA: usize = 0x10d_65a0;
 const CRIT_SECTION_WAIT_RVA: usize = 0x0a7_c330;
 const CRIT_SECTION_WAKE_RVA: usize = 0x001_9c50;
