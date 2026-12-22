@@ -628,8 +628,9 @@ struct Voice {
     dry_since: Option<Instant>,
     /// Cached `(heap_gen, ring_apu, ring_bytes, block, offset)` avoiding two
     /// `BTreeMap` lookups on every 256-byte ring block write while `HEAP_GEN`
-    /// is unchanged.
-    ring_cache: Option<(u64, u32, usize, Arc<Block>, usize)>,
+    /// is unchanged. Stored as `Weak<Block>` so `ApuFree` reclaims blocks
+    /// immediately even if an enabled voice stays idle.
+    ring_cache: Option<(u64, u32, usize, std::sync::Weak<Block>, usize)>,
     trace: Trace,
 }
 
@@ -1149,14 +1150,19 @@ fn step_tuned(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Take
     let Some(first_write) = fill_block(context, voice, Writer::Decoder) else {
         return busy;
     };
-    let _ring = lock(ring);
-    publish(context, first_write);
+    {
+        let _ring = lock(ring);
+        publish(context, first_write);
+    }
     // Drain additional already-decoded full blocks into remaining ring room
-    // without extra decode steps, cutting per-block pass overhead.
+    // without extra decode steps, while keeping `slot.ring` unlocked during
+    // `fill_block` so the real-time mixer thread (`advance_read`) never waits
+    // behind `HEAP` or stripe locks.
     while voice.pcm.len() >= SAMPLES_PER_BLOCK {
         let Some(next_write) = fill_block(context, voice, Writer::Decoder) else {
             break;
         };
+        let _ring = lock(ring);
         publish(context, next_write);
     }
     true
@@ -1198,18 +1204,27 @@ fn fill_block(context: Context, voice: &mut Voice, writer: Writer) -> Option<u32
     let ring_apu = context.get(7);
     let ring_bytes = size as usize * BLOCK_BYTES;
     let heap_gen = HEAP_GEN.load(Ordering::Acquire);
-    let cached_hit = matches!(
-        &voice.ring_cache,
-        Some((g, a, len, _, _)) if *g == heap_gen && *a == ring_apu && *len == ring_bytes
-    );
-    if !cached_hit {
-        let (block, offset) = heap.lookup(ring_apu, ring_bytes)?;
-        voice.ring_cache = Some((heap_gen, ring_apu, ring_bytes, Arc::clone(block), offset));
-    }
-    let (_, _, _, block, offset) = voice.ring_cache.as_ref()?;
+    let (block, offset) = match &voice.ring_cache {
+        Some((g, a, len, weak, off)) if *g == heap_gen && *a == ring_apu && *len == ring_bytes => {
+            if let Some(block) = weak.upgrade() {
+                (block, *off)
+            } else {
+                voice.ring_cache = None;
+                let (b, off) = heap.lookup(ring_apu, ring_bytes)?;
+                voice.ring_cache = Some((heap_gen, ring_apu, ring_bytes, Arc::downgrade(b), off));
+                (Arc::clone(b), off)
+            }
+        }
+        _ => {
+            voice.ring_cache = None;
+            let (b, off) = heap.lookup(ring_apu, ring_bytes)?;
+            voice.ring_cache = Some((heap_gen, ring_apu, ring_bytes, Arc::downgrade(b), off));
+            (Arc::clone(b), off)
+        }
+    };
     // Check the entire ring against its original allocation. A later block
     // must never land in a different allocation even if it is adjacent.
-    block.with_writable_at(*offset, ring_bytes, writer, |ring| {
+    block.with_writable_at(offset, ring_bytes, writer, |ring| {
         // SAFETY: write < size and the entire ring is mapped and protected
         // from pins and writes. The two private slices total at most one
         // block. Only an ended voice can have a short final block.
