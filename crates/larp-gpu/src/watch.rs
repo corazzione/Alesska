@@ -2745,6 +2745,21 @@ fn write_told(at: usize, len: usize) {
     crate::texevents::ours(at, len);
 }
 
+thread_local! {
+    /// Set while the current thread holds `BLOCK_LOCKS` and `GUARDS` inside
+    /// [`our_write`] so [`on_write`] passes any write fault from
+    /// `write_mapped_open` (`safecopy::copy_known`) straight through to
+    /// `safecopy::on_fault` instead of re-entering non-reentrant guard locks.
+    static IN_OUR_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct OurWriteGuard(bool);
+impl Drop for OurWriteGuard {
+    fn drop(&mut self) {
+        IN_OUR_WRITE.with(|c| c.set(self.0));
+    }
+}
+
 /// [`writing`] and then our own write `write` into title memory `[at, at +
 /// len)` (`crate::host::write_mapped` of what shaders wrote), holding the
 /// range's `BLOCK_LOCKS` stripes and [`OFF_LOCK_OPEN`] (with `GUARDS` unlocked)
@@ -2779,14 +2794,13 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     let (single, to_open) = open_for_off_lock(&mut g, at, end);
     #[cfg(feature = "diagnostics")]
     unobserve(at, end);
-    // Keep `BLOCK_LOCKS` and `OFF_LOCK_OPEN` across both off-lock opening and
-    // `write()` so concurrent `arm_stripes_off_lock`, `protect`,
-    // `protect_aliases` and `observe` cannot re-protect `[at, end)` mid-write,
-    // while releasing the global `GUARDS` write lock for unrelated threads.
     let _off_lock = OffLockOpenGuard::acquire(stripes);
     drop(g);
     finish_open_off_lock(single, to_open);
+    let prev = IN_OUR_WRITE.with(|c| c.replace(true));
+    let _in_our_write = OurWriteGuard(prev);
     let r = write();
+    drop(_in_our_write);
     drop(_off_lock);
     drop(_stripes);
     // In the heap fed in the card's memory: the bytes go up to it too.
@@ -3545,6 +3559,7 @@ fn install() {
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE
+            || IN_OUR_WRITE.with(std::cell::Cell::get)
         {
             return EXCEPTION_CONTINUE_SEARCH;
         }

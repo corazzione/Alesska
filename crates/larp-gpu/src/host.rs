@@ -10394,7 +10394,7 @@ fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> Option<usize>
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
-fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(usize, u32)> {
+fn flagged_pieces(flags: &[(usize, u32, bool)]) -> FastSet<(usize, u32)> {
     flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect()
 }
 
@@ -15455,11 +15455,15 @@ impl Host {
         // The ranges this submission's shaders may write, per copy in card memory.
         let declared: smallvec::SmallVec<[Declared; 4]> =
             back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
+        if declared.is_empty() && copies.is_empty() && !crate::shadow::card_sweep_pending() {
+            return None;
+        }
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
         // the queue is held, which the line's lock must not be taken under.
-        let air = self.flights(crate::queues::COMPUTE, 0, card_flights).flatten();
+        // Only inspect compute flights newer than the value graphics already waited on.
+        let air = self.flights_after_waited(crate::queues::COMPUTE, card_flights).flatten();
         // Reserve under the submission lock. Standalone sends publish
         // under this guard, deferred sends under the guard in send_groups.
         let mut order = late().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -16029,7 +16033,7 @@ impl Host {
             // plans have run, and their dwords are given to no other plan
             // before these are done with (`card_done`).
             let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = FastSet::default();
             for plan in plans {
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
@@ -16248,7 +16252,7 @@ impl Host {
                     return false;
                 }
                 // Pieces (copy, number) the compare flagged, with their ticket.
-                let mut tickets: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
+                let mut tickets: FastMap<(usize, u32), u32> = FastMap::default();
                 let mut flags: Vec<(usize, u32, bool)> = Vec::new();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
@@ -16271,7 +16275,7 @@ impl Host {
                     }
                 }
                 let fetched = flagged_pieces(&flags);
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = FastSet::default();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
@@ -16747,11 +16751,27 @@ impl Host {
     /// with the value of `of`'s fence the other queue was told to wait for
     /// so far ([`Host::order`]). `None` if there are none.
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
+        self.flights_inner(of, floor, false, f)
+    }
+
+    /// Like [`Self::flights`], skipping flights the other queue has already waited
+    /// on before acquiring `LINE` or materializing lazy `FlightTouch::Pending`.
+    fn flights_after_waited<R>(&self, of: usize, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
+        self.flights_inner(of, 0, true, f)
+    }
+
+    fn flights_inner<R>(
+        &self,
+        of: usize,
+        floor: u64,
+        after_waited: bool,
+        f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R,
+    ) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
         let done = unsafe { self.fences[of].GetCompletedValue() };
-        let floor = floor.max(done);
+        let floor = if after_waited { floor.max(done).max(waited) } else { floor.max(done) };
         if latest <= floor {
             return None;
         }
@@ -21772,6 +21792,21 @@ pub(crate) fn on_wine() -> bool {
             !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
         }
     })
+}
+
+/// Fast path for [`write_mapped`] when the caller has already opened the range's
+/// write guards (`crate::watch::our_write`): uses VEH-guarded in-place
+/// `safecopy::copy_known` for committed title heaps (still triggering OS
+/// `MEM_WRITE_WATCH` dirty tracking with zero kernel syscall), falling back to
+/// [`write_mapped`] on any fault or outside committed heaps.
+pub(crate) fn write_mapped_open(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if crate::regions::in_committed_heap(dst as usize, len) && crate::safecopy::copy_known(src, dst, len) {
+        return true;
+    }
+    write_mapped(dst, src, len)
 }
 
 /// Copies host memory into title memory after a submission (what shaders
