@@ -825,6 +825,42 @@ impl Flights {
     }
 }
 
+/// Subtracts `covered` intervals from `span`, returning the remaining
+/// half-open sub-spans on the stack for the common case (<= 4 pieces).
+fn uncovered_parts(
+    span: (usize, usize),
+    covered: impl IntoIterator<Item = (usize, usize)>,
+) -> smallvec::SmallVec<[(usize, usize); 4]> {
+    let mut parts = smallvec::SmallVec::new();
+    if span.0 >= span.1 {
+        return parts;
+    }
+    parts.push(span);
+    for (a, e) in covered {
+        if a >= e {
+            continue;
+        }
+        let mut rest = smallvec::SmallVec::with_capacity(parts.len() + 1);
+        for (from, to) in parts {
+            if e <= from || a >= to {
+                rest.push((from, to));
+                continue;
+            }
+            if from < a {
+                rest.push((from, a));
+            }
+            if e < to {
+                rest.push((e, to));
+            }
+        }
+        parts = rest;
+        if parts.is_empty() {
+            break;
+        }
+    }
+    parts
+}
+
 /// The merge of what the card wrote in a stretch of a copy. `now` is what
 /// the card's memory holds there, read once; `was` is the copy's reference
 /// for the stretch (its snapshot, or the CPU's side of a copy in the card's
@@ -3273,35 +3309,22 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
-            // (Most declared ranges lie elsewhere in the copy. A closed
-            // range has no bytes in the snapshot.)
-            if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
-                continue;
-            }
-            let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
+        let parts = uncovered_parts(
+            self.inside(address, len),
+            pending.iter().filter_map(|&(a, e)| {
+                if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
+                    None
+                } else {
+                    Some(self.inside(a, e - a))
                 }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
-            }
-            parts = rest;
-            if parts.is_empty() {
-                break;
-            }
-        }
+            }),
+        );
         pending.push(range);
         self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
+        if taken == 0 {
+            return;
+        }
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         if self.mapped {
             mapped_read(0, taken);
@@ -3317,9 +3340,6 @@ impl Shadow {
         });
         #[cfg(feature = "diagnostics")]
         SNAP_STATS[7].fetch_add(made.elapsed().as_micros() as u64, Ordering::Relaxed);
-        if taken == 0 {
-            return;
-        }
         let at = snapshot.as_mut_ptr() as usize;
         // Noted, and taken with the submission's other snapshots when its
         // refreshes are done (`take_snapshots`): the range is declared from
@@ -9735,6 +9755,23 @@ mod range_bookkeeping_tests {
         });
         assert!(unwound.is_err());
         assert!(Scratch::take(&WATCH_SCRATCH).is_empty());
+    }
+
+    #[test]
+    fn uncovered_parts_matches_exact_interval_subtraction() {
+        assert!(uncovered_parts((10, 10), [(0, 20)]).is_empty());
+        assert!(uncovered_parts((20, 10), []).is_empty());
+        assert_eq!(uncovered_parts((10, 50), []).as_slice(), &[(10, 50)]);
+        assert_eq!(uncovered_parts((10, 50), [(0, 10), (50, 80)]).as_slice(), &[(10, 50)]);
+        assert!(uncovered_parts((10, 50), [(0, 30), (30, 60)]).is_empty());
+        assert_eq!(
+            uncovered_parts((10, 50), [(20, 30), (35, 45)]).as_slice(),
+            &[(10, 20), (30, 35), (45, 50)]
+        );
+        assert_eq!(
+            uncovered_parts((10, 50), [(5, 20), (40, 60), (25, 25)]).as_slice(),
+            &[(20, 40)]
+        );
     }
 
     #[test]
