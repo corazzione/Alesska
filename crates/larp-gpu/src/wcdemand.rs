@@ -223,7 +223,10 @@ fn install() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let (what, at) = (r.ExceptionInformation[0], r.ExceptionInformation[1]);
-        if what > 1 || !in_range(at) {
+        // Never resurrect a decommitted WC page on a writeback fault from
+        // `host::write_mapped_open` (`watch::our_write`); let `safecopy::on_fault`
+        // handle it regardless of VEH registration order.
+        if what > 1 || !in_range(at) || (what == 1 && crate::watch::in_our_write()) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let page = at & !(PAGE - 1);

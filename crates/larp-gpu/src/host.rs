@@ -21800,6 +21800,7 @@ pub(crate) fn on_wine() -> bool {
 /// `MEM_WRITE_WATCH` dirty tracking with zero kernel syscall), falling back to
 /// [`write_mapped`] on any fault or outside committed heaps.
 pub(crate) fn write_mapped_open(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    debug_assert!(crate::watch::in_our_write());
     if len == 0 {
         return true;
     }

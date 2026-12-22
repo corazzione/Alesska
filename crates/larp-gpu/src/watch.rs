@@ -2760,6 +2760,13 @@ impl Drop for OurWriteGuard {
     }
 }
 
+/// Whether the current thread is inside [`our_write`] (guards opened,
+/// `BLOCK_LOCKS` and `GUARDS` held).
+#[inline]
+pub(crate) fn in_our_write() -> bool {
+    IN_OUR_WRITE.with(std::cell::Cell::get)
+}
+
 /// [`writing`] and then our own write `write` into title memory `[at, at +
 /// len)` (`crate::host::write_mapped` of what shaders wrote), holding the
 /// range's `BLOCK_LOCKS` stripes and [`OFF_LOCK_OPEN`] (with `GUARDS` unlocked)
