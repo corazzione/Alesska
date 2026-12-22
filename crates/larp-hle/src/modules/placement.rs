@@ -231,19 +231,53 @@ fn fastest_mask(cores: &[(u8, u64)]) -> Option<u64> {
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
 /// span multiple CCDs; otherwise all of that class. `None` where the host
 /// does not describe its cores or has several processor groups.
-fn better(cores: &[(u8, u64)]) -> Option<(u64, u64)> {
+fn symmetric_ccd_pair(caches: &[(u64, u64)], fast: u64, allowed: u64) -> Option<(u64, u64)> {
+    let largest = caches
+        .iter()
+        .filter(|(_, mask)| *mask & fast & allowed != 0)
+        .map(|(size, _)| *size)
+        .max()?;
+    let mut masks: Vec<u64> = caches
+        .iter()
+        .filter(|(size, mask)| *size == largest && *mask & fast & allowed != 0)
+        .map(|(_, mask)| *mask & fast & allowed)
+        .collect();
+    masks.sort_unstable();
+    masks.dedup();
+    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    if masks.len() >= 2 && masks[0].count_ones() >= 8 && masks[1].count_ones() >= 8 {
+        Some((masks[0], masks[1]))
+    } else {
+        None
+    }
+}
+
+fn ccd_split_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_CCD_SPLIT").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "true" | "ON" | "TRUE")
+        )
+    })
+}
+
+fn l3_caches(fast: u64) -> Vec<(u64, u64)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
-    let fast = fastest_mask(cores)?;
-    // (size, the processors under it) of each third-level cache over them.
-    let caches: Vec<(u64, u64)> = described(CACHE)
+    described(CACHE)
         .unwrap_or_default()
         .iter()
         .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
         .filter(|cache| cache.1 & fast != 0)
-        .collect();
+        .collect()
+}
+
+fn better(cores: &[(u8, u64)]) -> Option<(u64, u64)> {
+    let fast = fastest_mask(cores)?;
+    let caches = l3_caches(fast);
     let under = largest_cache_mask(&caches, fast);
     let preferred = if under & fast != 0 { under & fast } else { fast };
     // A second equal-class cache domain is not an efficiency core.
@@ -284,8 +318,10 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
-    if let Some(mask) = bound_to() {
-        larp_gpu::set_frame_threads(mask.count_ones() as usize);
+    let p = placement();
+    if let Some(mask) = p.bound {
+        let layer_threads = p.layer.unwrap_or(mask).count_ones() as usize;
+        larp_gpu::set_frame_threads(layer_threads);
         larp_gpu::on_frame_thread(frame_thread);
         if background_ecores_mask().is_some() {
             larp_gpu::on_background_thread(bind_background_ecores);
@@ -358,6 +394,7 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
 #[derive(Clone, Copy, Default)]
 struct Placement {
     bound: Option<usize>,
+    layer: Option<usize>,
     primary: Option<usize>,
     physical: usize,
 }
@@ -401,6 +438,7 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
     };
     Placement {
         bound,
+        layer: None,
         primary: restrict(primary),
         physical: primary.count_ones() as usize,
     }
@@ -422,9 +460,30 @@ fn chosen() -> Placement {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return Placement::default();
     };
-    let selected = select_cores(&cores, allowed as u64, better, fast, mode());
+    let mut selected = select_cores(&cores, allowed as u64, better, fast, mode());
     if matches!(mode(), Mode::Title | Mode::Free) {
         return selected;
+    }
+    if mode() == Mode::Fast && ccd_split_enabled() {
+        let caches = l3_caches(fast);
+        if let Some((ccd0, ccd1)) = symmetric_ccd_pair(&caches, fast, allowed as u64) {
+            let primary0 = cores.iter().fold(0u64, |all, &(_, siblings)| {
+                let available = siblings & ccd0;
+                all | (available & available.wrapping_neg())
+            });
+            selected.bound = Some(ccd0 as usize);
+            selected.layer = Some(ccd1 as usize);
+            selected.primary = (primary0 != 0 && primary0 != allowed as u64).then_some(primary0 as usize);
+            selected.physical = primary0.count_ones() as usize;
+            larp_gpu::list::set_stream_topology(selected.physical, 0);
+            tracing::info!(
+                title = listed(ccd0),
+                layer = listed(ccd1),
+                free = listed(allowed as u64),
+                "thread placement: symmetric dual-CCD split active (LARP_CCD_SPLIT=1)"
+            );
+            return selected;
+        }
     }
     let physical = selected.physical;
     let Some(wanted) = selected.bound else {
@@ -457,9 +516,14 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+/// Binds `thread` to [`bound_to`]'s processors (or the split layer CCD for `Side::Layer`), if any.
 fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+    let p = placement();
+    let mask = match side {
+        Side::Title => p.bound,
+        Side::Layer => p.layer.or(p.bound),
+    };
+    let Some(mask) = mask else { return };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -1692,5 +1756,17 @@ pub(crate) mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn symmetric_5900x_ccds_split_title_and_layer() {
+        assert_eq!(
+            super::symmetric_ccd_pair(&[(32, 0xfff), (32, 0xfff_000)], 0xfff_fff, 0xfff_fff),
+            Some((0xfff, 0xfff_000))
+        );
+        assert_eq!(
+            super::symmetric_ccd_pair(&[(96, 0xffff), (32, 0xffff_0000)], 0xffff_ffff, 0xffff_ffff),
+            None
+        );
     }
 }
