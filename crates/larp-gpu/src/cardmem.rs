@@ -710,8 +710,6 @@ pub(crate) fn pressure_tick(frame: u64) {
     if let Some((f, interval)) = periodic {
         interval.world.publish();
         summary(level, used, budget, refused, f, interval);
-    } else {
-        drop(g);
     }
     check_wddm_spill_guard(card);
 }
