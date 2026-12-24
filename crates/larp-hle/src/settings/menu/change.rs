@@ -152,6 +152,16 @@ fn previews(def: &Setting) -> bool {
 }
 
 pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> bool {
+    if let Item::Control(id) = item
+        && let Some((var, text)) = controls::env_override(id)
+    {
+        if matches!(action, Action::Press | Action::Step(_) | Action::Fraction(_) | Action::Reset) {
+            let text = format!("Fixed by {var}={text} in the environment: not changed here.");
+            s.menu.report(Err(text), "");
+            return true;
+        }
+        return false;
+    }
     if let Item::Pad(at) = item {
         return edit_pad(s, at, action, now);
     }

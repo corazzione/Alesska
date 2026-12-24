@@ -312,7 +312,10 @@ pub fn shutdown() {
 pub(crate) fn note_input(input: LastInput, why: &'static str) {
     static LINES: AtomicU32 = AtomicU32::new(0);
     const MOST_LINES: u32 = 300;
-    let before = LastInput::from_code(LAST_INPUT.swap(input.code(), Ordering::Relaxed));
+    let before = LastInput::from_code(LAST_INPUT.swap(input.code(), Ordering::AcqRel));
+    if before != Some(input) {
+        crate::aim_assist::sync();
+    }
     if input != LastInput::KeyboardMouse {
         LAST_PAD.store(input.code(), Ordering::Relaxed);
     }
@@ -476,7 +479,7 @@ pub(crate) fn mouse_moved(counts: u32, packets: u32) {
 
 /// The kind of device the player used last; `None` until any input is seen.
 pub fn last_input() -> Option<LastInput> {
-    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+    LastInput::from_code(LAST_INPUT.load(Ordering::Acquire))
 }
 
 /// Whether the keyboard and mouse are what the player uses now, as the

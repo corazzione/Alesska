@@ -4,12 +4,14 @@ use std::path::PathBuf;
 
 use larp_overlay::settings::Control;
 
+use crate::aim_assist::AimAssistMode;
 use crate::modules::gameinput::mnk;
 use crate::vehicle::AutoCenterMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Id {
     AimSensitivity,
+    AimAssist,
     StickSensitivity,
     InvertY,
     SprintMode,
@@ -78,6 +80,18 @@ fn entry(id: Id) -> (&'static str, &'static str, Field) {
             Slider {
                 steps: AIM_SENS_STEPS, decimals: 4, default: 0.0015,
                 get: mnk::aim_sensitivity, set: mnk::set_aim_sensitivity,
+            },
+        ),
+        Id::AimAssist => (
+            "Aim assist",
+            "Snap lock-on and camera aim assist: auto (M&K) disables on mouse/keyboard and restores on controller; off disables everywhere; stock keeps console behavior.",
+            "辅助瞄准",
+            "锁定与镜头辅助瞄准：自动 (键鼠) 在键鼠时关闭、手柄时恢复原版；关为全局自由瞄准；原版保留主机行为。",
+            Stepper {
+                names: &["off", "auto (M&K)", "stock"],
+                default: AimAssistMode::Auto as usize,
+                get: || mnk::aim_assist_mode() as usize,
+                set: |i| mnk::set_aim_assist_mode(AimAssistMode::from_u8(i as u8)),
             },
         ),
         Id::StickSensitivity => (
@@ -284,6 +298,11 @@ pub(super) fn control(id: Id, shown: Option<usize>, listening: bool) -> Control 
         }
         Field::Switch { get, .. } => Control::Switch(shown.map_or_else(get, |i| i != 0)),
         Field::Stepper { names, get, .. } => {
+            if id == Id::AimAssist
+                && let Some((_, mode)) = crate::aim_assist::env_override()
+            {
+                return Control::Fixed(names[mode as usize].to_owned());
+            }
             let index = shown.unwrap_or_else(get).min(names.len() - 1);
             Control::Stepper { value: names[index].to_owned(), index, count: names.len() }
         }
@@ -313,9 +332,15 @@ pub(super) fn default_text(id: Id) -> String {
     }
 }
 
+pub(super) fn env_override(id: Id) -> Option<(&'static str, &'static str)> {
+    (id == Id::AimAssist)
+        .then(|| crate::aim_assist::env_override().map(|(raw, _)| ("LARP_AIM_ASSIST", raw)))
+        .flatten()
+}
+
 pub(super) fn is_default(id: Id) -> bool {
-    // An inactive store has no saved choices to mark as changed.
-    if !mnk::enabled() {
+    // An inactive store or environment override has no editable file choice to mark changed.
+    if !mnk::enabled() || env_override(id).is_some() {
         return true;
     }
     match entry(id).2 {
@@ -328,14 +353,24 @@ pub(super) fn is_default(id: Id) -> bool {
 }
 
 pub(super) fn next_start(id: Id) -> bool {
-    id == Id::PromptStyle || (id == Id::VehicleAutoCenter && !crate::vehicle::auto_center_hook_active())
+    id == Id::PromptStyle
+        || (id == Id::VehicleAutoCenter && !crate::vehicle::auto_center_hook_active())
+        || (id == Id::AimAssist && !crate::aim_assist::installed())
 }
 
 /// The step shown differs from the one this run started with.
 pub(super) fn waits_for_start(id: Id, shown: Option<usize>) -> bool {
+    if env_override(id).is_some() || !next_start(id) {
+        return false;
+    }
+    if id == Id::AimAssist {
+        static STARTED: OnceLock<usize> = OnceLock::new();
+        let started = *STARTED.get_or_init(|| index(id));
+        return shown.unwrap_or_else(|| index(id)) != started;
+    }
     let Some((prompts, auto_center)) = mnk::started_with() else { return false };
     let started = if id == Id::PromptStyle { prompts as usize } else { auto_center as usize };
-    next_start(id) && shown.unwrap_or_else(|| index(id)) != started
+    shown.unwrap_or_else(|| index(id)) != started
 }
 
 pub(super) fn active() -> Result<(), &'static str> {

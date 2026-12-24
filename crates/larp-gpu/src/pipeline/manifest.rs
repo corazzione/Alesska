@@ -483,6 +483,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_NO_PAUSE_VODKA_MENU",
     // F10 menu Quit button toggle (`settings/panels.rs`).
     "LARP_MENU_QUIT",
+    // Live aim assist mode override (`aim_assist.rs`).
+    "LARP_AIM_ASSIST",
     "LARP_CCD_SPLIT",
     "LARP_OCCLUSION_AVX512",
     "LARP_ANIM_LPT_PRIO",

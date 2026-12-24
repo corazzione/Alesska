@@ -378,6 +378,7 @@ pub fn run(
     larp_hle::mouselook::install_for(&hash, image.base());
     larp_hle::mapmark::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
+    larp_hle::aim_assist::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
     // SAFETY: the image matches the mapped title and no title threads have started yet.
     unsafe {

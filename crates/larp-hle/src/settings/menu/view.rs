@@ -223,7 +223,11 @@ fn setting(s: &State, item: Item) -> Setting {
                 controls::control(id, pending, listening)
             };
             let changed = !controls::is_default(id);
-            let tag = controls::waits_for_start(id, pending).then(|| "Next start".into());
+            let tag = if controls::env_override(id).is_some() {
+                Some("Environment".into())
+            } else {
+                controls::waits_for_start(id, pending).then(|| "Next start".into())
+            };
             Setting { label: controls::words(id).0.into(), control, tag, changed }
         }
         Item::Pad(at) => {
@@ -293,6 +297,10 @@ fn info(s: &State, item: Item) -> Info {
             }
             if id == Id::ResetDefaults {
                 return Info { title: label.into(), about: about.into(), ..Info::default() };
+            }
+            if let Some((var, text)) = controls::env_override(id) {
+                let about = format!("{about} Fixed by {var}={text} in the environment; the file's value is not used.");
+                return Info { title: label.into(), about, ..Info::default() };
             }
             let applies = if controls::next_start(id) { "Next start" } else { "Now" };
             let reset = s.menu.shown_index(item).is_some() || !controls::is_default(id);
