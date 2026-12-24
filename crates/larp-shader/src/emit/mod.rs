@@ -224,6 +224,11 @@ pub(crate) const FAST_FP: u32 = 512;
 /// only where a class check, an ordered or unordered compare, or a strict
 /// output can read the product (its backward cone), and take the host
 /// multiply elsewhere as programs without a check do.
+///
+/// Off unless `LARP_SHADER_OPT` names its bit: the host multiply turns the exact
+/// product's `+0` (`0 * -x`) into `-0`, and the cone misses uses that can tell them
+/// apart (a reciprocal, a value stored for another pass). HJY-hajiyang/VDL-FSR 0.6.1
+/// reports dark smears beside wires and poles from it on an RX 9070.
 pub(crate) const CLASS_CONE_MUL: u32 = 16384;
 
 static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -248,9 +253,9 @@ pub fn host_rx_9000() -> bool {
 
 /// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
-/// - unset: every pass except fast floating-point math on AMD devices
-///   outside the RX 9000 allowlist. `LARP_AMD_FAST_FP=0/1` overrides both
-///   fast passes on AMD.
+/// - unset: every pass except 16384 (`CLASS_CONE_MUL`), and except fast
+///   floating-point math on AMD devices outside the RX 9000 allowlist.
+///   `LARP_AMD_FAST_FP=0/1` overrides both fast passes on AMD.
 /// - `0`: disable all optional passes.
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -271,6 +276,8 @@ pub fn host_rx_9000() -> bool {
 ///   4096 coalescing contiguous raw SRV loads (`WIDE`) and Wave32 cooperative
 ///   interval scan loop rewriting.
 ///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
+///   16384 the host multiply where no class check reads the product, in
+///   programs with one (`CLASS_CONE_MUL`; needs 256 too).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -327,11 +334,10 @@ fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 
             None => v.parse().ok(),
         });
     let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
-    let default = if amd && lighting_override(amd_fast) != Some(true) {
-        all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL)
-    } else {
-        all
-    };
+    let mut default = all & !CLASS_CONE_MUL;
+    if amd && lighting_override(amd_fast) != Some(true) {
+        default &= !(FAST_FP | FAST_MUL_LEGACY);
+    }
     parsed.map_or(default, |n| n & all)
 }
 
@@ -360,9 +366,20 @@ fn fast_fp_is_on_by_default_and_can_be_disabled() {
 }
 
 #[test]
+fn class_cone_mul_runs_only_when_its_bit_is_asked_for() {
+    for value in [None, Some(""), Some("invalid")] {
+        for (fast, amd) in [(None, false), (Some("1"), false), (None, true), (Some("1"), true)] {
+            assert_eq!(shader_passes(value, fast, amd) & CLASS_CONE_MUL, 0, "{value:?} {fast:?} {amd}");
+        }
+    }
+    assert_eq!(shader_passes(Some("0x4000"), None, false), CLASS_CONE_MUL);
+    assert_eq!(shader_passes(Some("16383"), None, false) & CLASS_CONE_MUL, 0);
+}
+
+#[test]
 fn amd_lighting_masks_only_fast_math_unless_explicitly_requested() {
     let all = shader_passes(None, None, false);
-    let strict = all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL);
+    let strict = all & !(FAST_FP | FAST_MUL_LEGACY);
     assert_ne!(strict, all);
     for mask in [None, Some(""), Some("bogus")] {
         for fast in [None, Some("0"), Some(" OFF "), Some("false"), Some("typo")] {
