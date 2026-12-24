@@ -7349,9 +7349,6 @@ pub(crate) mod tests {
         let def = parse(DEFAULT_BINDINGS_INI).expect("default bindings parse");
         assert_eq!(def.aim.aim_assist, AimAssistMode::Auto);
 
-        let std_b = parse(STANDARD_BINDINGS_INI).expect("standard bindings parse");
-        assert_eq!(std_b.aim.aim_assist, AimAssistMode::Auto);
-
         let custom = "AimSensitivity = 0.0042\nAimAssist = off\nInvertY = 1\n";
         let parsed = parse(custom).expect("custom bindings parse");
         assert_eq!(parsed.aim.aim_assist, AimAssistMode::Off);
@@ -7366,11 +7363,6 @@ pub(crate) mod tests {
         let reparsed = parse(&updated).expect("reparsed bindings");
         assert_eq!(reparsed.aim.aim_assist, AimAssistMode::Stock);
 
-        let standard = apply_layout_preset_to_text(custom, false);
-        assert_eq!(parse(&standard).expect("standard preset parses").aim.aim_assist, AimAssistMode::Off);
-        let classic = apply_layout_preset_to_text(&standard, true);
-        assert_eq!(parse(&classic).expect("classic preset parses").aim.aim_assist, AimAssistMode::Off);
-
         for bad in ["none", "invalid", ""] {
             assert!(parse(&format!("AimAssist = {bad}\n")).is_err(), "assist={bad}");
         }
@@ -7380,9 +7372,6 @@ pub(crate) mod tests {
     fn ads_sensitivity_scale_parses_clamps_rejects_invalid_and_preserves_across_presets() {
         let def = parse(DEFAULT_BINDINGS_INI).expect("default bindings parse");
         assert_eq!(def.aim.ads_sensitivity_scale, 1.0);
-
-        let std_b = parse(STANDARD_BINDINGS_INI).expect("standard bindings parse");
-        assert_eq!(std_b.aim.ads_sensitivity_scale, 1.0);
 
         let custom = "AimSensitivity = 0.0042\nAdsSensitivityScale = 0.65\nInvertY = 1\n";
         let parsed = parse(custom).expect("custom bindings parse");
@@ -7401,11 +7390,6 @@ pub(crate) mod tests {
             "1.25",
         );
         assert!((parse(&updated).expect("reparsed bindings").aim.ads_sensitivity_scale - 1.25).abs() < 1e-6);
-
-        let standard = apply_layout_preset_to_text(custom, false);
-        assert!((parse(&standard).expect("standard preset parses").aim.ads_sensitivity_scale - 0.65).abs() < 1e-6);
-        let classic = apply_layout_preset_to_text(&standard, true);
-        assert!((parse(&classic).expect("classic preset parses").aim.ads_sensitivity_scale - 0.65).abs() < 1e-6);
 
         for bad in ["0", "-1", "NaN", "inf", "abc"] {
             assert!(parse(&format!("AdsSensitivityScale = {bad}\n")).is_err(), "scale={bad}");

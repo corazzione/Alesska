@@ -2,7 +2,7 @@
 //! gameplay driver-cache worker. Discovery itself uses buffered file reads
 //! and owns no mapped views that we could safely unmap here.
 
-use super::MemoryLimit;
+use larp_gpu::pipeline::MemoryLimit;
 use std::ffi::c_void;
 
 // psapi.h: PROCESS_MEMORY_COUNTERS_EX. PrivateUsage is private commit,

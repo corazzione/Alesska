@@ -78,6 +78,7 @@ fn layer_default(def: &Setting) -> Option<&'static str> {
     match def.key {
         "panel_position" => Some("top-left"),
         "overlay_opacity" => Some("80%"),
+        "menu_quit" => Some("on"),
         _ => def.target.layer_default(),
     }
 }
@@ -2701,6 +2702,7 @@ mod tests {
         press(NEXT_PAGE);
         press(UP);
         press(UP); // Overlay opacity
+        press(UP); // Quit button
         press(UP); // Settings menu size
         press(UP); // Performance overlay position
         press(UP); // Performance overlay key

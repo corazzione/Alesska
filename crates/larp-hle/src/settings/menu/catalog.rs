@@ -843,7 +843,7 @@ mod tests {
         all.extend([
             Id::AimSensitivity, Id::StickSensitivity, Id::InvertY, Id::SprintMode, Id::KeyboardDriving,
             Id::VehicleAutoCenter, Id::GasRamp, Id::NativeActions, Id::AircraftBumperYaw, Id::AircraftTenkeyless,
-            Id::WheelWeaponSwitch, Id::AutoPadLayout,
+            Id::WheelWeaponSwitch, Id::AutoPadLayout, Id::AimAssist, Id::AdsSensitivityScale,
             Id::PromptStyle, Id::ResetDefaults,
         ].map(Item::Control));
         all.extend((0..mnk::CONTROLS.len()).map(|i| Item::Control(Id::Bind(i))));

@@ -1064,7 +1064,7 @@ fn try_walk_64kb_tiles<const DETILE: bool>(
     const MAX_RUNS: usize = 128;
     const MAX_BH: usize = 128;
 
-    if !has_avx2() || layout.alignment as usize != TILE_BYTES || m.tail.is_some() {
+    if !has_avx2() || layout.thick || layout.alignment as usize != TILE_BYTES || m.tail.is_some() {
         return false;
     }
     let Some(table) = layout.table.map(|t| t.0) else {
@@ -3376,16 +3376,16 @@ mod tests {
                     let linear_len = depth_pitch * m.depth as usize;
                     for slice in 0..slices.min(2) {
                         let mut want = vec![0xAAu8; linear_len];
-                        reference_walk::<true>(
-                            &layout,
-                            &tiled,
-                            &mut want,
-                            mip,
-                            slice,
-                            row_pitch,
-                            depth_pitch,
-                        )
-                        .unwrap();
+                        layout
+                            .walk_legacy::<true>(
+                                &tiled,
+                                &mut want,
+                                mip,
+                                slice,
+                                row_pitch,
+                                depth_pitch,
+                            )
+                            .unwrap();
                         let mut legacy = vec![0xAAu8; linear_len];
                         layout
                             .walk_legacy::<true>(

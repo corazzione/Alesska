@@ -1033,6 +1033,7 @@ fn the_reset_row_puts_every_button_back_on_the_second_press() {
 #[test]
 fn tabs_wrap_and_remember_the_selection_and_scroll() {
     if !isolated(&[]) { return }
+    super::set_quit_button(false);
     let mut s = menu_with_options();
     s.menu.shown = Some(view::build(&mut s));
     let mut positions = Vec::new();
@@ -1114,6 +1115,7 @@ fn color_filter_changes_live_and_saves_percent_choices() {
 
 #[test]
 fn repeat_pause_selection_tab_close_and_reset_commit_the_last_step() {
+    super::set_quit_button(false);
     let mut s = menu_with_options();
     let key = "reflection_quality";
     s.path = std::env::temp_dir().join(format!("larp-step-{}.ini", std::process::id()));
@@ -1915,12 +1917,11 @@ fn an_open_request_opens_the_menu_without_pressing_the_held_accept() {
     let mut s = State {
         path: std::env::temp_dir().join(format!("larp-open-request-{}.ini", std::process::id())),
         file: super::super::file::File::parse(""),
-        writable: false,
         opts: Vec::new(),
         menu: Menu::default(),
         manager: None,
         live: false,
-        applied: false,
+        applied: None,
     };
     let now = Instant::now();
     // The pause row's Accept is down when it asks.
@@ -1942,12 +1943,11 @@ fn the_quit_button_asks_before_it_quits() {
     let mut s = State {
         path: std::env::temp_dir().join(format!("larp-quit-{}.ini", std::process::id())),
         file: super::super::file::File::parse(""),
-        writable: false,
         opts: Vec::new(),
         menu: Menu::default(),
         manager: None,
         live: false,
-        applied: false,
+        applied: None,
     };
     let now = Instant::now();
     let poll = |s: &mut State, held| input::poll_at(s, held, held != 0, &[], now);
@@ -1994,12 +1994,11 @@ fn the_page_buttons_reach_the_quit_button_past_the_last_tab() {
     let mut s = State {
         path: std::env::temp_dir().join(format!("larp-quit-pad-{}.ini", std::process::id())),
         file: super::super::file::File::parse(""),
-        writable: false,
         opts: Vec::new(),
         menu: Menu::default(),
         manager: None,
         live: false,
-        applied: false,
+        applied: None,
     };
     let now = Instant::now();
     let poll = |s: &mut State, held| input::poll_at(s, held, held != 0, &[], now);
@@ -2045,17 +2044,16 @@ fn turned_off_the_quit_button_is_gone_and_the_tabs_wrap() {
     let mut s = State {
         path: std::env::temp_dir().join(format!("larp-quit-off-{}.ini", std::process::id())),
         file: super::super::file::File::parse(""),
-        writable: false,
         opts: Vec::new(),
         menu: Menu::default(),
         manager: None,
         live: false,
-        applied: false,
+        applied: None,
     };
     let now = Instant::now();
     let poll = |s: &mut State, held| input::poll_at(s, held, held != 0, &[], now);
     crate::settings::panels::apply(
-        definitions().find(|d| d.key == "menu_quit").unwrap(),
+        crate::settings::panels::EXTRA.iter().find(|d| d.key == "menu_quit").unwrap(),
         Some(0.0),
     );
     poll(&mut s, TOGGLE);
