@@ -605,6 +605,13 @@ fn pad_look_of(last: Option<LastInput>, playstation: bool, other: bool) -> bool 
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// True while either a physical host pad's right stick is deliberately pushed
+/// (> 0.20) or `mnk` is actively outputting right-stick axes (IJKL / wheel / minigame).
+static STICK_LOOK_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn stick_look_active() -> bool {
+    STICK_LOOK_ACTIVE.load(Ordering::Relaxed)
+}
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
 static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
@@ -3262,6 +3269,8 @@ impl State {
         // storing this poll. A retained virtual pad tap is not a new key.
         let previous = match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
             Some(Value::Keys(keys)) => keys.as_slice(),
+        let stick_look = pad.as_ref().is_some_and(|p| p.right_x.hypot(p.right_y) > 0.20) || sample.pad.right_x.abs() > 1e-4 || sample.pad.right_y.abs() > 1e-4;
+        STICK_LOOK_ACTIVE.store(stick_look, Ordering::Relaxed);
             _ => &[],
         };
         menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode);

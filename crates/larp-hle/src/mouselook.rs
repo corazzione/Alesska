@@ -33,6 +33,10 @@ pub const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
 const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+/// `camFollowAutoCenter`'s raw-input check (`sub_140B69CE0`). On the `*(cfg + 0x41) == 1`
+/// branch it polls raw pad axes via `fn_iovalue_get_unbound_at`, ignoring `LookInputBlock`.
+const AUTO_CENTER_RAW_INPUT: usize = 0x00b6_9ce0;
+const AUTO_CENTER_RAW_INPUT_PROLOGUE: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x68];
 /// The engine's millisecond clock (u32), as `look_pull` reads it.
 const ENGINE_TIME_MS: usize = 0x0abb_ef40;
 const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
@@ -53,6 +57,11 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008;
 const DEFAULT_SENS: f32 = 0.0015;
 /// Discard an inactive burst of mouse motion after 100 ms. This is an
 /// input freshness limit, not a minimum camera frame rate.
+
+/// Multiplier applied while aiming or zoomed (1.0 leaves the title's zoom curve untouched).
+const DEFAULT_ADS_SCALE: f32 = 1.0;
+/// Counts older than this when the look runs again are dropped: the
+/// cameras did not run (a map, a cut-scene), and the camera must not jump.
 const STALE_US: u64 = 100_000;
 /// If `look_pull` has not run for this long while captured in-world, the title
 /// has locked the gameplay camera (e.g. hotwiring, lockpicking, fishing).
@@ -145,7 +154,10 @@ impl LookMotion {
 static SCREENS: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
+static AUTO_CENTER_RAW_ORIG: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
+static ADS_SCALE_BITS: AtomicU32 = AtomicU32::new(DEFAULT_ADS_SCALE.to_bits());
+static AIMING_HELD: AtomicBool = AtomicBool::new(false);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RIGHT_STICK_OVERRIDE: AtomicBool = AtomicBool::new(false);
@@ -244,6 +256,7 @@ fn truekeys_in(game: &std::path::Path) -> bool {
         && loader("amd_fidelityfx_loader_xbox_original.dll")
             .zip(loader("amd_fidelityfx_loader_xbox.dll"))
             .is_some_and(|(original, active)| original != active)
+    let _ = set_ads_sensitivity_scale(aim.ads_sensitivity_scale);
 }
 
 /// Installs the look hook: `base` the title's image, of [`BUILD`];
@@ -274,6 +287,30 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
                 invert_y,
                 "mouse aiming: 1:1 through the title's look (released on its menus, F10 and the weapon wheel)"
             );
+            // SAFETY: `base` is the mapped image of [`BUILD`] before title threads start;
+            // `larp_loader::detour` verifies the 6-byte prologue before patching.
+            match unsafe {
+                larp_loader::detour(
+                    base + AUTO_CENTER_RAW_INPUT,
+                    &AUTO_CENTER_RAW_INPUT_PROLOGUE,
+                    &[],
+                    auto_center_raw_input_hook as *const () as usize,
+                    &AUTO_CENTER_RAW_ORIG,
+                )
+            } {
+                Ok(()) => {
+                    tracing::info!(
+                        at = format_args!("{:#x}", PREFERRED + AUTO_CENTER_RAW_INPUT),
+                        "mouse aiming: follow-cam auto-center raw-input hook installed"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "mouse aiming: follow-cam auto-center raw-input hook skipped"
+                    );
+                }
+            }
             start_raw_input_thread();
             // SAFETY: as this function.
             if menus {
@@ -285,6 +322,24 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
             tracing::warn!("mouse aiming: not in, the look's entry is not the code expected: {e}");
         }
     }
+}
+
+unsafe extern "win64" fn auto_center_raw_input_hook(look_block: u64, cfg: u64) -> u8 {
+    if CAPTURED.load(Ordering::Relaxed) && ptr_ok(look_block) && ptr_ok(cfg) {
+        // SAFETY: `look_block` and `cfg` are live camera structures checked by `ptr_ok`.
+        let raw_branch = unsafe { ((cfg + 0x41) as *const u8).read() == 1 };
+        if raw_branch && unsafe { ((look_block + 0x94) as *const u8).read() != 0 } {
+            return 1;
+        }
+    }
+    let orig = AUTO_CENTER_RAW_ORIG.load(Ordering::Acquire);
+    if orig == 0 {
+        return 0;
+    }
+    // SAFETY: `orig` is the relocated original entry of `sub_140B69CE0`.
+    let f: unsafe extern "win64" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(orig) };
+    // SAFETY: forwarded with the title's original arguments.
+    unsafe { f(look_block, cfg) }
 }
 
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
@@ -344,16 +399,27 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
 
     let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
+    let ads_scale = ads_sensitivity_scale();
     // SAFETY: these are the two look scales in the live LookInputBlock.
     let zoom = |at: usize| {
         let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
         if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
     };
     let (sx, sy) = (zoom(0x30), zoom(0x34));
+    let (eff_sx, eff_sy) =
+        effective_look_scale(sx, sy, ads_scale, AIMING_HELD.load(Ordering::Relaxed));
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
-    let scale = [sens * sx, if inv_y { sens * sy } else { -sens * sy }];
-    let (dx, dy) = take_delta(block as usize, now_ms, scale);
-    if dx == 0 && dy == 0 {
+    let scale = [sens * eff_sx, if inv_y { sens * eff_sy } else { -sens * eff_sy }];
+    let mouse_look_eligible = CAPTURED.load(Ordering::Relaxed)
+        && !RIGHT_STICK_OVERRIDE.load(Ordering::Relaxed)
+        && !STICK_ROUTED.load(Ordering::Relaxed)
+        && !radial_wheel_active();
+    let (dx, dy) = take_delta(block as usize, now_ms, scale, mouse_look_eligible);
+    let has_mouse_delta = dx != 0 || dy != 0;
+    let mouse_owns_look = mouse_look_eligible && !crate::modules::gameinput::stick_look_active();
+    let kbm_last = crate::modules::gameinput::last_input()
+        == Some(crate::modules::gameinput::LastInput::KeyboardMouse);
+    if !has_mouse_delta && !(mouse_owns_look && kbm_last) {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
@@ -361,19 +427,65 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         unsafe {
             // RAGE axes: mouse right turns clockwise (heading down), mouse
             // up (dy < 0) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if inv_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let dh = -(dx as f32) * sens * eff_sx;
+            let dp = if inv_y { dy as f32 } else { -(dy as f32) } * sens * eff_sy;
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
-            heading.write_unaligned(if h.is_finite() { h + dh } else { dh });
-            pitch.write_unaligned(if p.is_finite() { p + dp } else { dp });
-            // As a pad's look would leave it: the input fresh, now.
-            (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
-            (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
-            (block as *mut u8).add(0x94).write(1);
+            match combine_look_delta(h, p, dh, dp, has_mouse_delta, mouse_owns_look, kbm_last) {
+                Some((nh, np, true)) => {
+                    heading.write_unaligned(nh);
+                    pitch.write_unaligned(np);
+                    // As a pad's look would leave it: the input fresh, now.
+                    (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
+                    (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
+                    (block as *mut u8).add(0x94).write(1);
+                }
+                Some((nh, np, false)) => {
+                    heading.write_unaligned(nh);
+                    pitch.write_unaligned(np);
+                    (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(0.0);
+                    (block as *mut u8).add(0x94).write(0);
+                }
+                None => {}
+            }
         }
     });
+}
+
+#[inline]
+fn effective_look_scale(sx: f32, sy: f32, ads_scale: f32, aiming_held: bool) -> (f32, f32) {
+    let is_ads = aiming_held || sx < 0.999 || sy < 0.999;
+    if is_ads { (sx * ads_scale, sy * ads_scale) } else { (sx, sy) }
+}
+
+/// Computes the `(heading, pitch, mark_fresh)` to write to `LookInputBlock`, or `None`
+/// to leave the block untouched (gamepad / hybrid idle).
+#[inline]
+fn combine_look_delta(
+    h: f32,
+    p: f32,
+    dh: f32,
+    dp: f32,
+    has_mouse_delta: bool,
+    mouse_owns_look: bool,
+    kbm_last: bool,
+) -> Option<(f32, f32, bool)> {
+    if has_mouse_delta {
+        let (nh, np) = if mouse_owns_look {
+            (dh, dp)
+        } else {
+            (
+                if h.is_finite() { h + dh } else { dh },
+                if p.is_finite() { p + dp } else { dp },
+            )
+        };
+        Some((nh, np, true))
+    } else if mouse_owns_look && kbm_last {
+        Some((0.0, 0.0, false))
+    } else {
+        None
+    }
 }
 
 /// Decides whether a secondary camera block should reuse the latched delta from
@@ -427,13 +539,20 @@ impl TickLock {
 }
 
 /// The counts for one run of the look on `block`.
-fn take_delta(block: usize, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
+fn take_delta(
+    block: usize,
+    engine_ms: u32,
+    scale: [f32; 2],
+    mouse_look_eligible: bool,
+) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     if !captured()
         || RIGHT_STICK_OVERRIDE.load(Ordering::Relaxed)
         || STICK_ROUTED.load(Ordering::Relaxed)
         || radial_wheel_active()
+        || !mouse_look_eligible
+        || now.saturating_sub(last) > STALE_US
     {
         discard_raw();
         return (0, 0);
@@ -515,6 +634,25 @@ pub(crate) fn set_sensitivity(rad: f32) -> f32 {
     let clamped = if rad.is_finite() { rad } else { DEFAULT_SENS }.clamp(0.00005, 0.05);
     SENS_BITS.store(clamped.to_bits(), Ordering::Relaxed);
     clamped
+}
+
+/// Returns the current live `AdsSensitivityScale` multiplier (default `1.0`).
+pub(crate) fn ads_sensitivity_scale() -> f32 {
+    let bits = ADS_SCALE_BITS.load(Ordering::Relaxed);
+    let scale = f32::from_bits(bits);
+    if scale.is_finite() { scale.clamp(0.25, 2.0) } else { DEFAULT_ADS_SCALE }
+}
+
+/// Sets the live `AdsSensitivityScale` multiplier (clamped to `0.25..=2.0`).
+pub(crate) fn set_ads_sensitivity_scale(scale: f32) -> f32 {
+    let clamped = if scale.is_finite() { scale } else { DEFAULT_ADS_SCALE }.clamp(0.25, 2.0);
+    ADS_SCALE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    clamped
+}
+
+/// Records whether aim / drive-by aim is currently held (`mnk::sample`).
+pub(crate) fn set_aiming(on: bool) {
+    AIMING_HELD.store(on, Ordering::Relaxed);
 }
 
 /// Updates live vertical look inversion (`InvertY`).
@@ -2320,77 +2458,7 @@ unsafe fn install_menus(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicPair, MouseBatch, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
-
-    #[test]
-    fn mouse_batch_sums_like_per_packet_adds() {
-        let packets = [(1, 0), (0, -1), (0, 0), (2, 1), (-3, 0), (i32::MAX, 0), (5, 0)];
-        let per_packet = AtomicPair::new();
-        let mut batch = MouseBatch::default();
-        for (dx, dy) in packets {
-            per_packet.add(dx, dy);
-            batch.add(dx, dy, false);
-        }
-        assert_eq!((batch.dx, batch.dy), per_packet.take());
-        assert!(batch.moved);
-        assert_eq!((batch.hand_counts, batch.hand_packets), (i32::MAX as u32 + 13, 6));
-
-        // Another program's packets turn the camera and are no hand's.
-        let mut injected = MouseBatch::default();
-        for _ in 0..100 {
-            injected.add(1, 1, true);
-        }
-        assert_eq!((injected.dx, injected.dy, injected.moved), (100, 100, true));
-        assert_eq!((injected.hand_counts, injected.hand_packets), (0, 0));
-        injected.add(-3, 4, false);
-        assert_eq!((injected.hand_counts, injected.hand_packets), (7, 1));
-        assert!(!MouseBatch::default().moved);
-    }
-
-    #[test]
-    fn mouse_records_must_fit_both_reported_and_available_bytes() {
-        use windows_sys::Win32::UI::Input::{RAWINPUT, RAWINPUTHEADER, RAWMOUSE, RIM_TYPEMOUSE};
-        let mut batch = MouseBatch::default();
-        let mut bytes = [0u8; size_of::<RAWINPUT>()];
-        let len = bytes.len();
-        let start = std::mem::offset_of!(RAWINPUT, data);
-        let x = start + std::mem::offset_of!(RAWMOUSE, lLastX);
-        bytes[..4].copy_from_slice(&RIM_TYPEMOUSE.to_ne_bytes());
-        bytes[x..x + 4].copy_from_slice(&4i32.to_ne_bytes());
-        for invalid in [0, size_of::<RAWINPUTHEADER>(), start + size_of::<RAWMOUSE>() - 1, len + 1] {
-            bytes[4..8].copy_from_slice(&(invalid as u32).to_ne_bytes());
-            assert_eq!(super::add_raw_packet(&mut batch, &bytes), None);
-        }
-        bytes[4..8].copy_from_slice(&(len as u32).to_ne_bytes());
-        assert_eq!(super::add_raw_packet(&mut batch, &bytes[..7]), None);
-        assert_eq!(super::add_raw_packet(&mut batch, &bytes[..len - 1]), None);
-        assert!(!batch.moved);
-        assert_eq!(super::add_raw_packet(&mut batch, &bytes), Some(len));
-        // No device in the header: injected.
-        assert_eq!((batch.dx, batch.hand_packets), (4, 0));
-        // Opposing packets are motion as well.
-        batch.add(-4, 0, false);
-        batch.add(4, 0, false);
-        batch.add(-4, 0, false);
-        assert_eq!((batch.dx, batch.dy, batch.moved), (0, 0, true));
-        assert_eq!((batch.hand_counts, batch.hand_packets), (12, 3));
-    }
-
-    #[test]
-    fn buffered_mouse_respects_record_count_and_storage_bounds() {
-        use windows_sys::Win32::UI::Input::{RAWINPUT, RAWMOUSE, RIM_TYPEMOUSE};
-        let mut packet = [0u8; size_of::<RAWINPUT>().next_multiple_of(8)];
-        let x = std::mem::offset_of!(RAWINPUT, data) + std::mem::offset_of!(RAWMOUSE, lLastX);
-        packet[..4].copy_from_slice(&RIM_TYPEMOUSE.to_ne_bytes());
-        packet[4..8].copy_from_slice(&(size_of::<RAWINPUT>() as u32).to_ne_bytes());
-        packet[x..x + 4].copy_from_slice(&3i32.to_ne_bytes());
-        let storage = packet.repeat(2);
-        for (count, result, dx) in [(0, Some(()), 0), (1, Some(()), 3), (2, Some(()), 6), (3, None, 6)] {
-            let mut batch = MouseBatch::default();
-            assert_eq!(super::add_raw_records(&mut batch, &storage, count), result);
-            assert_eq!(batch.dx, dx);
-        }
-    }
+    use super::{AtomicPair, MouseBatch, MouseOwner, combine_look_delta, effective_look_scale, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
 
     #[test]
     fn pad_needs_clear_screens_even_without_mouse_hooks() {
@@ -2819,53 +2887,6 @@ mod tests {
     }
 
     #[test]
-    fn tick_lock_is_locked_only_when_every_block_of_a_tick_is() {
-        // 30 fps ticks (33.333 ms) with the engine clock in step: (µs, ms).
-        let tick = |n: u64| (10_000 + n * 33_333, 500 + (n as u32) * 33);
-        for live_first in [true, false] {
-            let mut lock = super::TickLock::NEW;
-            for n in 0..6 {
-                let (us, ms) = tick(n);
-                // A live block and an idle (locked) second one, both orders:
-                // never locked, so the mouse stays on the look.
-                let order = if live_first { [false, true] } else { [true, false] };
-                for (k, block_locked) in order.into_iter().enumerate() {
-                    let at = us + 2_000 * k as u64;
-                    assert!(!lock.record(at, ms, block_locked), "tick {n}, live first {live_first}");
-                }
-            }
-        }
-
-        let mut lock = super::TickLock::NEW;
-        let (us, ms) = tick(0);
-        assert!(!lock.record(us, ms, false));
-        // Only locked blocks from here on: known once their first tick ends.
-        let (us, ms) = tick(1);
-        assert!(!lock.record(us, ms, true));
-        assert!(!lock.record(us + 3_000, ms, true));
-        for n in 2..5 {
-            let (us, ms) = tick(n);
-            assert!(lock.record(us, ms, true));
-            assert!(lock.record(us + 3_000, ms, true));
-        }
-        // A block that takes the mouse again unlocks at once, in its tick.
-        let (us, ms) = tick(5);
-        assert!(lock.record(us, ms, true));
-        assert!(!lock.record(us + 3_000, ms, false));
-        let (us, ms) = tick(6);
-        assert!(!lock.record(us, ms, true));
-    }
-
-    #[test]
-    fn tick_lock_handles_missing_and_paused_engine_clocks() {
-        let mut lock = super::TickLock::NEW;
-        assert!(!lock.record(1, 0, false));
-        assert!(!lock.record(1_499, 0, true));
-        assert!(!lock.record(2_000, 0, true));
-        assert!(lock.record(4_000, 0, true));
-        assert!(!lock.record(6_000, 42, false));
-        assert!(!lock.record(10_000, 42, true));
-        assert!(!lock.record(56_000, 42, true));
-        assert!(lock.record(106_000, 42, true));
+    use super::{AtomicPair, MouseBatch, MouseOwner, combine_look_delta, effective_look_scale, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
     }
 }

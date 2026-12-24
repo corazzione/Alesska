@@ -12,6 +12,7 @@ use crate::vehicle::AutoCenterMode;
 pub(super) enum Id {
     AimSensitivity,
     AimAssist,
+    AdsSensitivityScale,
     StickSensitivity,
     InvertY,
     SprintMode,
@@ -31,6 +32,7 @@ pub(super) enum Id {
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050, 0.0060,
 ];
+const ADS_SENS_STEPS: &[f32] = &[0.25, 0.35, 0.50, 0.65, 0.75, 0.85, 1.00, 1.15, 1.25, 1.50, 1.75, 2.00];
 const STICK_SENS_STEPS: &[f32] = &[0.045, 0.075, 0.100, 0.135, 0.175, 0.220, 0.280, 0.350];
 /// Keyboard gas ramp choices in milliseconds, in the order of the stepper's names. 0 is off.
 const GAS_RAMP_STEPS: [u16; 6] = [0, 300, 500, 700, 1000, 1500];
@@ -92,6 +94,14 @@ fn entry(id: Id) -> (&'static str, &'static str, Field) {
                 default: AimAssistMode::Auto as usize,
                 get: || mnk::aim_assist_mode() as usize,
                 set: |i| mnk::set_aim_assist_mode(AimAssistMode::from_u8(i as u8)),
+        Id::AdsSensitivityScale => (
+            "ADS sensitivity scale",
+            "Multiplier applied to 1:1 mouse sensitivity while aiming or zoomed (1.00 = stock zoom curve).",
+            "瞄准缩放灵敏度",
+            "瞄准或开镜缩放时乘在 1:1 鼠标灵敏度上的倍率 (1.00 为游戏原生缩放曲线)。",
+            Slider {
+                steps: ADS_SENS_STEPS, decimals: 2, default: 1.00,
+                get: mnk::ads_sensitivity_scale, set: mnk::set_ads_sensitivity_scale,
             },
         ),
         Id::StickSensitivity => (
