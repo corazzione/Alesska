@@ -156,6 +156,17 @@ const DEVICES: usize = 2;
 const HISTORY: usize = 32;
 const POLL: Duration = Duration::from_millis(8);
 
+/// Input ownership for in-process mods. Bit 0 is set while the layer
+/// captures gameplay input; every ownership transition increments the word.
+#[unsafe(export_name = "vodka_input_capture_epoch")]
+pub static INPUT_CAPTURE_EPOCH: AtomicU32 = AtomicU32::new(0);
+
+fn set_input_capture(epoch: &AtomicU32, captured: bool) {
+    let _ = epoch.fetch_update(Ordering::Release, Ordering::Relaxed, |value| {
+        ((value & 1 != 0) != captured).then(|| value.wrapping_add(1))
+    });
+}
+
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
 const FALLBACK_BUTTONS: [(u8, u32); 14] = [
@@ -1281,6 +1292,7 @@ fn menu_input(
         mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
     }
     let holding = larp_gpu::pipeline::holding_input();
+    set_input_capture(&INPUT_CAPTURE_EPOCH, taken || holding);
     larp_gpu::framewarp::set_menu_locked(taken || holding);
     if taken {
         (None, Vec::new(), pad_block)
