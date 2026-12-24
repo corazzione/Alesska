@@ -165,6 +165,7 @@ fn pipeline_keys() {
     // names of the pipelines without one stay (`places_lookup_encodes_title_and_unlisted_with_generation`),
     // and so do all of them with the option off: measured, 6857 of 6857 were
     // read from an earlier build's cache, and 45 of 6859 made again with it on.
+    // Smooth lamp shadows (`LARP_SHADOW_SMOOTHING`) moved the identity: `active` may give its form.
     pin(
         "warm identity",
         [
@@ -177,7 +178,7 @@ fn pipeline_keys() {
                 "fn folder()",
             )),
         ],
-        "1119186be6a310fdb4205c91bf77116f48e532130ce80f2c46a630494e8a8b49",
+        "2e907ba86cacda9d97b7773c93b73997076e1b01cc0fb788f06551921789b738",
     );
     pin(
         "pipeline keys",
