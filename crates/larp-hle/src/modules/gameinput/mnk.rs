@@ -1408,6 +1408,8 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         }
         if out.eq_ignore_ascii_case("AimAssist") || out.eq_ignore_ascii_case("aim_assist") {
             b.aim.aim_assist = AimAssistMode::parse(input).ok_or_else(err)?;
+            continue;
+        }
         if out.eq_ignore_ascii_case("AdsSensitivityScale")
             || out.eq_ignore_ascii_case("ads_sensitivity_scale")
             || out.eq_ignore_ascii_case("AdsSensitivity")
@@ -1881,12 +1883,13 @@ impl LiveStore {
             crate::mouselook::set_sensitivity(b.aim.sensitivity.unwrap_or(DEFAULT_AIM_SENSITIVITY));
         }
         crate::mouselook::set_invert_y(b.aim.invert_y);
+        let _ = crate::mouselook::set_ads_sensitivity_scale(b.aim.ads_sensitivity_scale);
+        crate::aim_assist::set_mode(b.aim.aim_assist);
         crate::vehicle::set_keyboard_driving(b.vehicle.keyboard_driving);
         crate::vehicle::set_auto_center_mode(b.vehicle.auto_center);
         *snapshot = Arc::new(b);
         CONFIG_REV.fetch_add(1, Release);
     }
-    let _ = crate::mouselook::set_ads_sensitivity_scale(b.aim.ads_sensitivity_scale);
 }
 
 // A missing file interrupts the sequence. Two equal reads debounce editor saves
@@ -1914,7 +1917,6 @@ impl BindingWatch {
             None
         }
     }
-    crate::aim_assist::set_mode(b.aim.aim_assist);
 }
 
 #[cfg(test)]
@@ -3233,7 +3235,9 @@ fn is_aiming(
     match real_seat {
         Seat::None | Seat::Passenger => lt_held,
         Seat::Driver | Seat::BoatDriver => driving && !cinematic && native_vehicle_aim_held,
-        Seat::AircraftPilot => false,
+        Seat::AircraftPilot | Seat::DronePilot => false,
+    }
+}
 
 fn positional_mode(wheel: bool, manual: bool, locked: bool, radio: bool, reel: bool) -> u8 {
     if wheel && !radio {
@@ -3503,6 +3507,19 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         now,
     );
     walk_stick(&mut pad, b, foot_gameplay, context, rs_mouse_held, walk_held);
+    let native_vehicle_aim_held = b.native_actions.enabled
+        && b.native_actions.vehicle_aim != 0
+        && held(b.native_actions.vehicle_aim);
+    crate::mouselook::set_aiming(is_aiming(
+        actual_seat,
+        driving,
+        cinematic,
+        ui,
+        unlocked,
+        radial_wheel,
+        aiming,
+        native_vehicle_aim_held,
+    ));
     Some(m.finish_sample(pad, on_foot && !unlocked))
 }
 
@@ -7356,7 +7373,10 @@ pub(crate) mod tests {
 
         for bad in ["none", "invalid", ""] {
             assert!(parse(&format!("AimAssist = {bad}\n")).is_err(), "assist={bad}");
+        }
+    }
 
+    #[test]
     fn ads_sensitivity_scale_parses_clamps_rejects_invalid_and_preserves_across_presets() {
         let def = parse(DEFAULT_BINDINGS_INI).expect("default bindings parse");
         assert_eq!(def.aim.ads_sensitivity_scale, 1.0);

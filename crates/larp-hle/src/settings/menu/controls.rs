@@ -87,18 +87,16 @@ fn entry(id: Id) -> (&'static str, &'static str, Field) {
         Id::AimAssist => (
             "Aim assist",
             "Snap lock-on and camera aim assist: auto (M&K) disables on mouse/keyboard and restores on controller; off disables everywhere; stock keeps console behavior.",
-            "辅助瞄准",
-            "锁定与镜头辅助瞄准：自动 (键鼠) 在键鼠时关闭、手柄时恢复原版；关为全局自由瞄准；原版保留主机行为。",
             Stepper {
                 names: &["off", "auto (M&K)", "stock"],
                 default: AimAssistMode::Auto as usize,
                 get: || mnk::aim_assist_mode() as usize,
                 set: |i| mnk::set_aim_assist_mode(AimAssistMode::from_u8(i as u8)),
+            },
+        ),
         Id::AdsSensitivityScale => (
             "ADS sensitivity scale",
             "Multiplier applied to 1:1 mouse sensitivity while aiming or zoomed (1.00 = stock zoom curve).",
-            "瞄准缩放灵敏度",
-            "瞄准或开镜缩放时乘在 1:1 鼠标灵敏度上的倍率 (1.00 为游戏原生缩放曲线)。",
             Slider {
                 steps: ADS_SENS_STEPS, decimals: 2, default: 1.00,
                 get: mnk::ads_sensitivity_scale, set: mnk::set_ads_sensitivity_scale,
@@ -374,7 +372,7 @@ pub(super) fn waits_for_start(id: Id, shown: Option<usize>) -> bool {
         return false;
     }
     if id == Id::AimAssist {
-        static STARTED: OnceLock<usize> = OnceLock::new();
+        static STARTED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let started = *STARTED.get_or_init(|| index(id));
         return shown.unwrap_or_else(|| index(id)) != started;
     }

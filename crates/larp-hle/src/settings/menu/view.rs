@@ -91,10 +91,10 @@ pub(super) fn build(s: &mut State) -> SettingsView {
         quit_button: super::quit_button(),
         quit_focused: s.menu.header && !s.menu.quitting,
         dialog: s.menu.quitting.then(|| Dialog {
-            title: tr("Quit the game?").into(),
-            text: tr("Progress since your last save is lost.").into(),
-            confirm: tr("Quit").into(),
-            cancel: tr("Cancel").into(),
+            title: "Quit the game?".into(),
+            text: "Progress since your last save is lost.".into(),
+            confirm: "Quit".into(),
+            cancel: "Cancel".into(),
         }),
         rows,
     };

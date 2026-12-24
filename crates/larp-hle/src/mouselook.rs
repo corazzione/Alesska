@@ -234,7 +234,10 @@ pub fn install_for(blake3_hex: &str, base: usize) {
             tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
         }
         // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
-        Some(aim) => unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) },
+        Some(aim) => {
+            let _ = set_ads_sensitivity_scale(aim.ads_sensitivity_scale);
+            unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
+        }
     }
     if aim.is_none() && blake3_hex == BUILD {
         let truekeys = crate::runtime::image_path(base).is_some_and(|exe| exe.parent().is_some_and(truekeys_in));
@@ -256,7 +259,6 @@ fn truekeys_in(game: &std::path::Path) -> bool {
         && loader("amd_fidelityfx_loader_xbox_original.dll")
             .zip(loader("amd_fidelityfx_loader_xbox.dll"))
             .is_some_and(|(original, active)| original != active)
-    let _ = set_ads_sensitivity_scale(aim.ads_sensitivity_scale);
 }
 
 /// Installs the look hook: `base` the title's image, of [`BUILD`];
@@ -2884,9 +2886,5 @@ mod tests {
         assert!(!share_latched(0x1000, 0x2000, 10_000, 43_333, 500, 533));
         // Stale (> 50 ms) never shares even if engine clock paused.
         assert!(!share_latched(0x1000, 0x2000, 10_000, 70_000, 500, 500));
-    }
-
-    #[test]
-    use super::{AtomicPair, MouseBatch, MouseOwner, combine_look_delta, effective_look_scale, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
     }
 }

@@ -133,6 +133,8 @@ const OVERRIDES: Group = Group {
 const CONTROLS: &[Group] = &[
     group("Mouse", &[
         Item::Control(Id::AimSensitivity),
+        Item::Control(Id::AdsSensitivityScale),
+        Item::Control(Id::AimAssist),
         Item::Control(Id::StickSensitivity),
         Item::Control(Id::InvertY),
         Item::Control(Id::WheelWeaponSwitch),

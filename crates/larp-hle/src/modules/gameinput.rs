@@ -3267,10 +3267,10 @@ impl State {
         };
         // Compare the title's keys after F10 and pipeline filtering, before
         // storing this poll. A retained virtual pad tap is not a new key.
+        let stick_look = pad.right_x.hypot(pad.right_y) > 0.20 || sample.pad.right_x.abs() > 1e-4 || sample.pad.right_y.abs() > 1e-4;
+        STICK_LOOK_ACTIVE.store(stick_look, Ordering::Relaxed);
         let previous = match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
             Some(Value::Keys(keys)) => keys.as_slice(),
-        let stick_look = pad.as_ref().is_some_and(|p| p.right_x.hypot(p.right_y) > 0.20) || sample.pad.right_x.abs() > 1e-4 || sample.pad.right_y.abs() > 1e-4;
-        STICK_LOOK_ACTIVE.store(stick_look, Ordering::Relaxed);
             _ => &[],
         };
         menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode);
