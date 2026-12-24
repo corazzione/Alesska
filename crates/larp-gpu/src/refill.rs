@@ -3,10 +3,22 @@
 
 use std::sync::{Condvar, Mutex};
 use std::thread::{self, ThreadId};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+struct Owner {
+    thread: ThreadId,
+    speculative: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct WaitStats {
+    pub(super) permit_wait: Duration,
+    pub(super) waited_speculative: bool,
+    pub(super) timed_out: bool,
+}
 
 pub(super) struct Refill {
-    owner: Mutex<Option<ThreadId>>,
+    owner: Mutex<Option<Owner>>,
     done: Condvar,
 }
 
@@ -20,41 +32,78 @@ impl Refill {
 
     /// Only an outer None means a miss. Drop the pool lock before returning
     /// from `take`, and publish the new heap and first reservation in `grow`.
+    #[cfg(test)]
     pub(super) fn get_or_grow<T>(
         &self,
         limit: Duration,
-        mut take: impl FnMut() -> Option<Option<T>>,
+        take: impl FnMut() -> Option<Option<T>>,
         grow: impl FnOnce() -> Option<T>,
     ) -> Option<T> {
+        self.get_or_grow_with(limit, limit, take, grow).0
+    }
+
+    pub(super) fn get_or_grow_with<T>(
+        &self,
+        fg_limit: Duration,
+        spec_limit: Duration,
+        mut take: impl FnMut() -> Option<Option<T>>,
+        grow: impl FnOnce() -> Option<T>,
+    ) -> (Option<T>, WaitStats) {
         if let Some(result) = take() {
-            return result;
+            return (result, WaitStats::default());
         }
-        let permit = self.begin(limit);
+        let (permit, stats) = self.begin_inner(fg_limit, spec_limit, false);
         // Recheck even after a timeout: a piece may have been returned.
         if let Some(result) = take() {
-            return result;
+            return (result, stats);
         }
         // A timeout or driver callback uses the caller's committed-buffer
         // fallback. Never race another full heap or change its failure state.
-        let _owner = permit?;
-        grow()
+        let Some(_owner) = permit else {
+            return (None, stats);
+        };
+        (grow(), stats)
     }
 
+    #[cfg(test)]
     pub(super) fn begin(&self, limit: Duration) -> Option<Permit<'_>> {
+        self.begin_inner(limit, limit, false).0
+    }
+
+    pub(super) fn begin_speculative(&self, limit: Duration) -> Option<Permit<'_>> {
+        self.begin_inner(limit, limit, true).0
+    }
+
+    fn begin_inner(
+        &self,
+        fg_limit: Duration,
+        spec_limit: Duration,
+        speculative: bool,
+    ) -> (Option<Permit<'_>>, WaitStats) {
         let me = thread::current().id();
-        let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-        if *owner == Some(me) {
-            return None;
+        let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if owner.as_ref().is_some_and(|o| o.thread == me) {
+            return (None, WaitStats::default());
         }
-        let (mut owner, _) = self
-            .done
-            .wait_timeout_while(owner, limit, |o| o.is_some())
-            .unwrap_or_else(|e| e.into_inner());
+        let mut stats = WaitStats::default();
         if owner.is_some() {
-            return None;
+            let saw_spec = owner.as_ref().is_some_and(|o| o.speculative);
+            let limit = if saw_spec { spec_limit } else { fg_limit };
+            let t0 = Instant::now();
+            owner = self
+                .done
+                .wait_timeout_while(owner, limit, |o| o.is_some())
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+            stats.permit_wait = t0.elapsed();
+            stats.waited_speculative = saw_spec;
+            if owner.is_some() {
+                stats.timed_out = true;
+                return (None, stats);
+            }
         }
-        *owner = Some(me);
-        Some(Permit(self))
+        *owner = Some(Owner { thread: me, speculative });
+        (Some(Permit(self)), stats)
     }
 }
 
@@ -63,7 +112,7 @@ pub(super) struct Permit<'a>(&'a Refill);
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
         *self.0.owner.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.0.done.notify_one();
+        self.0.done.notify_all();
     }
 }
 
@@ -197,5 +246,40 @@ mod tests {
             assert_eq!(failed, None);
             assert_eq!(next.unwrap().join().unwrap(), Some(1));
         });
+    }
+
+    #[test]
+    fn foreground_uses_short_timeout_behind_speculative_owner_and_falls_back_cleanly() {
+        let refill = Refill::new();
+        let owner = refill.begin_speculative(LIMIT).unwrap();
+        let (got, stats) = thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    refill.get_or_grow_with(
+                        Duration::from_secs(2),
+                        Duration::from_millis(20),
+                        || None,
+                        || panic!("foreground must not grow while speculative owner holds permit"),
+                    )
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(got, None::<usize>);
+        assert!(stats.waited_speculative);
+        assert!(stats.timed_out);
+        assert!(stats.permit_wait < Duration::from_millis(500));
+
+        // After speculative owner finishes, foreground acquires cleanly without timing out.
+        drop(owner);
+        let (got, stats) = refill.get_or_grow_with(
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+            || None,
+            || Some(42),
+        );
+        assert_eq!(got, Some(42));
+        assert!(!stats.timed_out);
+        assert!(!stats.waited_speculative);
     }
 }

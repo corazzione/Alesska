@@ -8,7 +8,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::{Layout, alloc, dealloc};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -46,6 +46,7 @@ static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 /// below the pointer is the title's to corrupt and proves nothing).
 static REGISTRY: [LazyLock<Mutex<HashMap<usize, Layout>>>; 32] =
     [const { LazyLock::new(|| Mutex::new(HashMap::new())) }; 32];
+static GUEST_SLABS: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 fn registry_for(user: usize) -> &'static Mutex<HashMap<usize, Layout>> {
     // Mix in higher bits so page-aligned blocks also spread across shards.
@@ -492,9 +493,30 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             PAGE_READWRITE,
         );
     }
-    alloc_default(size, attributes, |user, layout| {
+    let Some(layout) = layout(size, attributes) else {
+        return std::ptr::null_mut();
+    };
+    let fallback = if size >= larp_core::large_pages::DEFAULT_LARGE_PAGE_BYTES
+        && layout.align() <= larp_core::large_pages::DEFAULT_LARGE_PAGE_BYTES
+    {
+        match larp_core::large_pages::try_guest_slab(size) {
+            Ok((ptr, rounded)) => {
+                GUEST_SLABS.lock().unwrap_or_else(|e| e.into_inner()).insert(ptr.as_ptr() as usize);
+                larp_core::large_pages::record_guest_commit(0, rounded, None);
+                return ptr.as_ptr().cast();
+            }
+            Err(reason) => Some(reason),
+        }
+    } else {
+        None
+    };
+    let ptr = alloc_default(size, attributes, |user, layout| {
         register_block(registry_for(user), user, layout, |registry| registry.try_reserve(1))
-    })
+    });
+    if !ptr.is_null() && let Some(reason) = fallback {
+        larp_core::large_pages::record_guest_commit(layout.size(), 0, Some(reason));
+    }
+    ptr
 }
 
 /// Allocates one non-32-bit block and records it through `register`
@@ -547,6 +569,13 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             // SAFETY: the 32-bit path allocates a whole virtual reservation.
             unsafe { VirtualFree(address, 0, MEM_RELEASE) != 0 }
         });
+        return;
+    }
+    if (address as usize).is_multiple_of(larp_core::large_pages::DEFAULT_LARGE_PAGE_BYTES)
+        && GUEST_SLABS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize))
+    {
+        // SAFETY: `address` came from `try_guest_slab` and was claimed once from `GUEST_SLABS`.
+        unsafe { larp_core::large_pages::free_virtual_alloc_large(std::ptr::NonNull::new_unchecked(address.cast())) };
         return;
     }
     // A plausible but altered header could select the wrong base. Only
@@ -2641,5 +2670,26 @@ mod default_allocator_tests {
     fn an_allocation_whose_registration_fails_is_null() {
         let block = alloc_default(1000, 0, |_, _| false);
         assert!(block.is_null());
+    }
+
+    #[test]
+    fn guest_large_page_slab_round_trips_or_falls_back_cleanly() {
+        let size = larp_core::large_pages::DEFAULT_LARGE_PAGE_BYTES;
+        let block = XMemAllocDefault(size, 0);
+        assert!(!block.is_null());
+        // SAFETY: `block` is a live writable allocation of at least `size` bytes.
+        unsafe {
+            let bytes = block.cast::<u8>();
+            bytes.write(0xA5);
+            bytes.add(size - 1).write(0x5A);
+            assert_eq!(bytes.read(), 0xA5);
+            assert_eq!(bytes.add(size - 1).read(), 0x5A);
+        }
+        let was_slab = GUEST_SLABS.lock().unwrap().contains(&(block as usize));
+        if was_slab {
+            assert!((block as usize).is_multiple_of(size));
+        }
+        XMemFreeDefault(block, 0);
+        assert!(!GUEST_SLABS.lock().unwrap().contains(&(block as usize)));
     }
 }

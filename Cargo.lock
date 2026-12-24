@@ -240,6 +240,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "iced-x86",
  "larp-core",
  "larp-game",
  "larp-gpu",
@@ -254,6 +255,7 @@ dependencies = [
  "mimalloc",
  "tracing",
  "walkdir",
+ "windows-sys",
 ]
 
 [[package]]
@@ -264,6 +266,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+ "windows-sys",
 ]
 
 [[package]]
@@ -393,6 +396,7 @@ dependencies = [
 name = "larp-recomp"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "larp-loader",
  "tracing",
  "windows-sys",

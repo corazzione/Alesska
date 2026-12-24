@@ -379,6 +379,10 @@ pub fn run(
     larp_hle::mapmark::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
+    // SAFETY: the image matches the mapped title and no title threads have started yet.
+    unsafe {
+        larp_hle::joinwake::install(&hash, image.base(), image.info().size_of_image as usize, None);
+    }
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());

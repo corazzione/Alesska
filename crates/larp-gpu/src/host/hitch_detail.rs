@@ -83,9 +83,10 @@ pub(super) struct Sample {
 pub(super) fn enabled() -> Option<&'static Totals> {
     static DETAIL: OnceLock<Option<Totals>> = OnceLock::new();
     DETAIL.get_or_init(|| {
-        (super::hitch_threshold_us() != 0
-            && std::env::var("LARP_LOG_HITCH_DETAIL").as_deref() == Ok("1"))
-            .then(Totals::default)
+        let on = super::hitch_threshold_us() != 0
+            && std::env::var("LARP_LOG_HITCH_DETAIL").as_deref() == Ok("1");
+        tracing::info!(on, "perf: hitch preparation detail (LARP_LOG_HITCH_DETAIL)");
+        on.then(Totals::default)
     }).as_ref()
 }
 
@@ -146,6 +147,7 @@ impl Totals {
             super::WHY_READ => "read",
             super::WHY_RUN => "step",
             super::WHY_MOST => "list_limit",
+            super::WHY_PRESENT_INFLIGHT => "present_inflight",
             super::WHY_FENCE => "fence",
             _ => "other",
         };
@@ -176,6 +178,10 @@ mod tests {
         assert_eq!((sample.largest_reason, sample.largest_ms), ("read", 1.5));
         let empty = totals.take();
         assert_eq!((empty.synchronous_ms, empty.relay_ms, empty.largest_reason), (0., 0., "none"));
+        totals.relay(super::super::WHY_PRESENT_INFLIGHT, 900);
+        totals.relay(super::super::WHY_MOST, 400);
+        let split = totals.take();
+        assert_eq!((split.largest_reason, split.largest_ms), ("present_inflight", 0.9));
         totals.relay(usize::MAX, 1_000);
         assert_eq!(totals.take().largest_reason, "other");
     }

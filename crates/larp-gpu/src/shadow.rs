@@ -3139,15 +3139,25 @@ impl Shadow {
         // The opt-in in-place writer requires a private mapping based at
         // zero. Never give objdirect a mapping of the entire shared slab.
         let in_place = crate::bufobj::direct_wanted();
+        let readback = crate::copyback::readbacks::of(object.start, object.len).is_some();
         let mut shadow = if !in_place && len <= crate::directslab::MAX_PAYLOAD
             && crate::regions::pool_at(object.start).is_none()
             && let Some(slice) = crate::directslab::alloc(
                 crate::directslab::PoolKind::Uploaded,
                 len,
-                crate::copyback::readbacks::of(object.start, object.len).is_some(),
+                readback,
             )
         {
             Self::direct_copy(start, len, slice)
+        } else if in_place
+            && len <= crate::directslab::MAX_PAYLOAD
+            && crate::regions::pool_at(object.start).is_none()
+            && let Some(slice) = crate::directslab::alloc_for_object_direct(len, readback)
+        {
+            let map = slice.data;
+            let mut shadow = Self::direct_copy(start, len, slice);
+            shadow.object_direct = Some(Box::new(objdirect::Direct::new(map)));
+            shadow
         } else {
             let size = len.next_multiple_of(1 << 16);
             let direct = if in_place {

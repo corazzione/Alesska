@@ -350,8 +350,47 @@ static UPLOAD_GROWTH: crate::refill::Refill = crate::refill::Refill::new();
 const UPLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const UPLOAD_LIMIT: usize = 8;
 const UPLOAD_IDLE_MS: u64 = 10_000;
+const UPLOAD_WARM_DEFAULT: usize = 4;
+const UPLOAD_WARM_IDLE_MS: u64 = 60_000;
+const UPLOAD_SPEC_WAIT_DEFAULT_MS: u64 = 2_000;
 // Publish the entire reserve policy at once to growth and return paths.
 static UPLOAD_SPARES: AtomicUsize = AtomicUsize::new(UPLOAD_LIMIT);
+
+fn parse_warm_spares(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(UPLOAD_WARM_DEFAULT)
+        .clamp(2, UPLOAD_LIMIT)
+}
+
+fn warm_idle_ms(warm_spares: usize) -> u64 {
+    if warm_spares > 2 { UPLOAD_WARM_IDLE_MS } else { UPLOAD_IDLE_MS }
+}
+
+fn upload_warm_spares() -> usize {
+    static WARM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WARM.get_or_init(|| {
+        let warm_spares = parse_warm_spares(std::env::var("LARP_UPLOAD_WARM_SPARES").ok().as_deref());
+        let idle_ms = warm_idle_ms(warm_spares);
+        tracing::info!(warm_spares, idle_ms, "perf: upload heap warm spares (LARP_UPLOAD_WARM_SPARES)");
+        warm_spares
+    })
+}
+
+fn parse_spec_wait_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(UPLOAD_SPEC_WAIT_DEFAULT_MS)
+        .clamp(0, 2_000)
+}
+
+fn upload_spec_wait() -> std::time::Duration {
+    static WAIT_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *WAIT_MS.get_or_init(|| {
+        let spec_wait_ms = parse_spec_wait_ms(std::env::var("LARP_UPLOAD_SPEC_WAIT_MS").ok().as_deref());
+        tracing::info!(spec_wait_ms, "perf: upload foreground wait on speculative grow (LARP_UPLOAD_SPEC_WAIT_MS)");
+        spec_wait_ms
+    });
+    std::time::Duration::from_millis(ms)
+}
 static LOW_RAM: AtomicBool = AtomicBool::new(false);
 /// The card is close to its budget. Kept apart from [`LOW_RAM`]: only this
 /// makes a heap's release wait on the thread that lets it go.
@@ -367,6 +406,10 @@ pub fn on_ram_pressure(report: fn(bool)) {
 
 pub(crate) fn low_ram() -> bool {
     LOW_RAM.load(Ordering::Relaxed)
+}
+
+pub(crate) fn upload_spares_now() -> usize {
+    UPLOAD_SPARES.load(Ordering::Relaxed)
 }
 
 // Adapted from JamesCicada's #1675. The arena and upload reserve share
@@ -433,7 +476,7 @@ fn request_growth(device: &ID3D12Device) {
         let device = device.clone();
         let work = move || {
             while rx.recv().is_ok() {
-                let Some(_growth) = UPLOAD_GROWTH.begin(UPLOAD_WAIT) else { continue };
+                let Some(_growth) = UPLOAD_GROWTH.begin_speculative(UPLOAD_WAIT) else { continue };
                 let needed = needs_room(&pool(Kind::Upload));
                 if needed {
                     let _ = grow(&device, Kind::Upload, 0);
@@ -447,11 +490,24 @@ fn request_growth(device: &ID3D12Device) {
     }
 }
 
+#[cfg(test)]
 fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest: bool) -> bool {
+    trim_upload_with(empty, since, now, limit, newest, 2, UPLOAD_IDLE_MS)
+}
+
+fn trim_upload_with(
+    empty: usize,
+    since: Option<u64>,
+    now: u64,
+    limit: usize,
+    newest: bool,
+    warm_spares: usize,
+    warm_idle_ms: u64,
+) -> bool {
     match limit {
         0 => true,
         1 => !newest || since.is_none_or(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
-        _ => empty > 2 && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
+        _ => empty > warm_spares && since.is_some_and(|t| now.saturating_sub(t) >= warm_idle_ms),
     }
 }
 
@@ -495,6 +551,8 @@ pub(crate) fn second() {
 fn trim_upload_spares(ram: bool, limit: usize) {
     let now = crate::host::now_ms();
     let defer = ram && reaper().is_some();
+    let warm = upload_warm_spares();
+    let idle_ms = warm_idle_ms(warm);
     let mut retired = Vec::new();
     {
         let mut pool = pool(Kind::Upload);
@@ -505,7 +563,9 @@ fn trim_upload_spares(ram: bool, limit: usize) {
         let mut left = empty;
         let newest = empties.max_by_key(|&(_, since)| since).map(|(i, _)| i);
         for (i, slot) in pool.heaps.iter_mut().enumerate() {
-            if slot.as_ref().is_some_and(|h| h.empty() && trim_upload(empty, h.empty_since, now, limit, newest == Some(i))) {
+            if slot.as_ref().is_some_and(|h| {
+                h.empty() && trim_upload_with(empty, h.empty_since, now, limit, newest == Some(i), warm, idle_ms)
+            }) {
                 if defer {
                     let relief = let_go_for_ram(Kind::Upload, left);
                     *slot = slot.take().and_then(|heap| defer_heap(Kind::Upload, heap, relief));
@@ -733,28 +793,70 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         let ahead = one && kind == Kind::Upload && heap_size_of(kind) - len < 2 * MOST;
         Some((made, ahead))
     };
-    let (piece, ahead) = take_or_grow(kind, one, available, make)?;
+    let take_t0 = std::time::Instant::now();
+    let (got, stats) = take_or_grow_measured(kind, one, available, make);
+    let take_us = take_t0.elapsed().as_micros() as u64;
+    if take_us >= 5_000 || stats.timed_out {
+        let mem = crate::ram::memory();
+        let (empty_spares, pool_free_mb) = POOLS[kind as usize]
+            .try_lock()
+            .ok()
+            .map(|p| {
+                let spares = p.heaps.iter().flatten().filter(|h| h.empty()).count();
+                (Some(spares), Some(free_mb(&p.heaps)))
+            })
+            .unwrap_or((None, None));
+        tracing::warn!(
+            kind = ?kind,
+            req_kb = len >> 10,
+            wait_ms = take_us as f64 / 1e3,
+            permit_wait_ms = stats.permit_wait.as_micros() as f64 / 1e3,
+            waited_speculative = stats.waited_speculative,
+            permit_timed_out = stats.timed_out,
+            fell_back = got.is_none(),
+            empty_spares,
+            pool_free_mb,
+            tid = crate::host::thread_id(),
+            low_ram = low_ram(),
+            upload_spares = UPLOAD_SPARES.load(Ordering::Relaxed),
+            commit_free_mb = mem.map(|m| m.commit_free >> 20),
+            commit_limit_mb = mem.map(|m| m.commit_limit >> 20),
+            "heap take: slow buffer heap allocation/wait"
+        );
+    }
+    let (piece, ahead) = got?;
     if ahead && upload_growth_allowed() {
         request_growth(device);
     }
     Some(piece)
 }
 
+#[cfg(test)]
 fn take_or_grow<T>(
     kind: Kind,
     one: bool,
     available: impl Fn() -> Option<Option<T>>,
     make: impl FnOnce() -> Option<T>,
 ) -> Option<T> {
+    take_or_grow_measured(kind, one, available, make).0
+}
+
+fn take_or_grow_measured<T>(
+    kind: Kind,
+    one: bool,
+    available: impl Fn() -> Option<Option<T>>,
+    make: impl FnOnce() -> Option<T>,
+) -> (Option<T>, crate::refill::WaitStats) {
     if !one {
-        available().unwrap_or_else(make)
+        (available().unwrap_or_else(make), crate::refill::WaitStats::default())
     } else if kind == Kind::Upload {
-        UPLOAD_GROWTH.get_or_grow(UPLOAD_WAIT, available, make)
+        UPLOAD_GROWTH.get_or_grow_with(UPLOAD_WAIT, upload_spec_wait(), available, make)
     } else {
-        available().unwrap_or_else(|| {
+        let got = available().unwrap_or_else(|| {
             let _growth = GROWTH[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
             available().unwrap_or_else(make)
-        })
+        });
+        (got, crate::refill::WaitStats::default())
     }
 }
 
@@ -790,8 +892,27 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
+    let create_t0 = std::time::Instant::now();
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let create_us = create_t0.elapsed().as_micros() as u64;
+    if create_us >= 5_000 {
+        let mem = crate::ram::memory();
+        tracing::warn!(
+            kind = ?kind,
+            size_mb = size >> 20,
+            req_kb = len >> 10,
+            speculative = (len == 0),
+            create_ms = create_us as f64 / 1e3,
+            ok = made.is_ok(),
+            tid = crate::host::thread_id(),
+            low_ram = low_ram(),
+            upload_spares = UPLOAD_SPARES.load(Ordering::Relaxed),
+            commit_free_mb = mem.map(|m| m.commit_free >> 20),
+            commit_limit_mb = mem.map(|m| m.commit_limit >> 20),
+            "heap grow: slow ID3D12Device::CreateHeap"
+        );
+    }
     let error = made.as_ref().err().map(|e| e.code());
     let Some(heap) = made.ok().and(heap) else {
         if len == 0 {
@@ -1137,6 +1258,38 @@ mod tests {
         assert_eq!(retire_on_return(1, 4, [2].into_iter()), Some(2));
         assert_eq!(retire_on_return(UPLOAD_LIMIT, 8, 0..8), Some(8));
         assert_eq!(retire_on_return(UPLOAD_LIMIT, 7, 0..7), None);
+    }
+
+    #[test]
+    fn warm_spares_prevents_10s_churn_under_healthy_ram_but_preserves_pressure_trim() {
+        // Healthy RAM with warm=4 and idle=60s keeps 3..=4 spares and resists 10s trimming.
+        assert!(!trim_upload_with(4, Some(0), UPLOAD_IDLE_MS + 1_000, UPLOAD_LIMIT, false, 4, UPLOAD_WARM_IDLE_MS));
+        assert!(!trim_upload_with(5, Some(0), UPLOAD_IDLE_MS + 1_000, UPLOAD_LIMIT, false, 4, UPLOAD_WARM_IDLE_MS));
+        assert!(trim_upload_with(5, Some(0), UPLOAD_WARM_IDLE_MS, UPLOAD_LIMIT, false, 4, UPLOAD_WARM_IDLE_MS));
+        assert!(!trim_upload_with(4, Some(0), UPLOAD_WARM_IDLE_MS, UPLOAD_LIMIT, false, 4, UPLOAD_WARM_IDLE_MS));
+        // Under Low/Critical RAM (limit=1 or 0), warm_spares never blocks pressure trimming.
+        assert!(trim_upload_with(2, Some(0), 0, 1, false, 4, UPLOAD_WARM_IDLE_MS));
+        assert!(trim_upload_with(1, Some(0), UPLOAD_IDLE_MS, 1, true, 4, UPLOAD_WARM_IDLE_MS));
+        assert!(trim_upload_with(1, Some(0), 0, 0, true, 4, UPLOAD_WARM_IDLE_MS));
+    }
+
+    #[test]
+    fn upload_warm_spares_and_spec_wait_parsers_clamp_safely() {
+        assert_eq!(parse_warm_spares(None), UPLOAD_WARM_DEFAULT);
+        assert_eq!(parse_warm_spares(Some("bad")), UPLOAD_WARM_DEFAULT);
+        assert_eq!(parse_warm_spares(Some("0")), 2);
+        assert_eq!(parse_warm_spares(Some("2")), 2);
+        assert_eq!(parse_warm_spares(Some("6")), 6);
+        assert_eq!(parse_warm_spares(Some("99")), UPLOAD_LIMIT);
+        assert_eq!(warm_idle_ms(2), UPLOAD_IDLE_MS);
+        assert_eq!(warm_idle_ms(4), UPLOAD_WARM_IDLE_MS);
+
+        assert_eq!(UPLOAD_SPEC_WAIT_DEFAULT_MS, 2_000);
+        assert_eq!(parse_spec_wait_ms(None), UPLOAD_SPEC_WAIT_DEFAULT_MS);
+        assert_eq!(parse_spec_wait_ms(Some("bad")), UPLOAD_SPEC_WAIT_DEFAULT_MS);
+        assert_eq!(parse_spec_wait_ms(Some("0")), 0);
+        assert_eq!(parse_spec_wait_ms(Some("25")), 25);
+        assert_eq!(parse_spec_wait_ms(Some("99999")), 2_000);
     }
 
     #[test]

@@ -5760,6 +5760,10 @@ pub(crate) struct HeapPassGate {
     /// `WaitOnAddress` so `PassRun::finish` wakes all of them in parallel
     /// without a serial mutex convoy.
     in_flight: AtomicU64,
+    /// Packed thin-worker owner token of the active `HEAP_PASS` runner (0 when
+    /// idle or run by a non-worker thread). Used for priority inheritance when
+    /// a closer or submitter blocks waiting for the pass to complete.
+    owner: AtomicU64,
     running: std::sync::Mutex<()>,
 }
 
@@ -5781,6 +5785,7 @@ impl HeapPassGate {
         Self {
             completed: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
+            owner: AtomicU64::new(0),
             running: std::sync::Mutex::new(()),
         }
     }
@@ -5793,7 +5798,22 @@ impl HeapPassGate {
         (self.completed.load(Ordering::Acquire) < stamp).then_some(active)
     }
 
+    #[cfg(test)]
     fn turn(&self, stamp: u64, wait: bool) -> PassTurn<'_> {
+        self.turn_with(stamp, wait, || 0, |_, _| {})
+    }
+
+    fn turn_with<F>(
+        &self,
+        stamp: u64,
+        wait: bool,
+        owner_now: impl Fn() -> u64,
+        mut on_wait: F,
+    ) -> PassTurn<'_>
+    where
+        F: FnMut(u64, bool),
+    {
+        let mut waited_rounds = 0u32;
         loop {
             if self.completed.load(Ordering::Acquire) >= stamp {
                 return PassTurn::Done;
@@ -5810,6 +5830,7 @@ impl HeapPassGate {
                 if self.completed.load(Ordering::Relaxed) >= stamp {
                     return PassTurn::Done;
                 }
+                self.owner.store(owner_now(), Ordering::Release);
                 self.in_flight.store(stamp, Ordering::Release);
                 return PassTurn::Run(PassRun { gate: self, stamp, finished: false, _lock: guard });
             }
@@ -5817,21 +5838,28 @@ impl HeapPassGate {
                 return PassTurn::Done;
             };
             if active >= stamp {
+                let hp_owner = self.owner.load(Ordering::Acquire);
+                if hp_owner != 0 {
+                    on_wait(hp_owner, waited_rounds > 0);
+                }
                 // SAFETY: `in_flight` and `active` are live aligned 8-byte values.
+                // 5 ms timeout aligns escalation with `Batch::finish()`'s tail-boost cadence.
                 unsafe {
                     crate::fence::wait_on_address(
                         self.in_flight.as_ptr().cast(),
                         std::ptr::from_ref(&active).cast(),
                         8,
-                        10,
+                        5,
                     );
                 }
+                waited_rounds = waited_rounds.saturating_add(1);
                 continue;
             }
             let guard = self.running.lock().unwrap_or_else(|e| e.into_inner());
             if self.completed.load(Ordering::Relaxed) >= stamp {
                 return PassTurn::Done;
             }
+            self.owner.store(owner_now(), Ordering::Release);
             self.in_flight.store(stamp, Ordering::Release);
             return PassTurn::Run(PassRun { gate: self, stamp, finished: false, _lock: guard });
         }
@@ -5842,6 +5870,7 @@ impl PassRun<'_> {
     fn finish(mut self) {
         self.finished = true;
         self.gate.completed.store(self.stamp, Ordering::Release);
+        self.gate.owner.store(0, Ordering::Release);
         self.gate.in_flight.store(0, Ordering::Release);
         crate::fence::wake_address(self.gate.in_flight.as_ptr().cast());
     }
@@ -5850,6 +5879,7 @@ impl PassRun<'_> {
 impl Drop for PassRun<'_> {
     fn drop(&mut self) {
         if !self.finished {
+            self.gate.owner.store(0, Ordering::Release);
             self.gate.in_flight.store(0, Ordering::Release);
             crate::fence::wake_address(self.gate.in_flight.as_ptr().cast());
         }
@@ -5860,6 +5890,71 @@ static HEAP_PASS: HeapPassGate = HeapPassGate::new();
 pub(crate) static HEAP_PASS_OWED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_PASS_SETTLE_WAITS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_PASS_SETTLE_MICROS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HEAP_PASS_PRIO_BOOSTS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HEAP_PASS_TAIL_BOOSTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn heap_pass_diag_snapshot() -> (u64, u64, u64, u64) {
+    (
+        HEAP_PASS_SETTLE_WAITS.load(Ordering::Relaxed),
+        HEAP_PASS_SETTLE_MICROS.load(Ordering::Relaxed),
+        HEAP_PASS_PRIO_BOOSTS.load(Ordering::Relaxed),
+        HEAP_PASS_TAIL_BOOSTS.load(Ordering::Relaxed),
+    )
+}
+
+fn heap_pass_prio_inherit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_flag("LARP_HEAP_PASS_PRIO_INHERIT");
+        tracing::info!(on, "perf: heap-pass priority inheritance (LARP_HEAP_PASS_PRIO_INHERIT)");
+        on
+    })
+}
+
+pub(crate) fn heap_pass_owner() -> u64 {
+    if heap_pass_prio_inherit() {
+        HEAP_PASS.owner.load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
+
+fn current_heap_pass_owner() -> u64 {
+    if heap_pass_prio_inherit() {
+        crate::list::current_worker_owner()
+    } else {
+        0
+    }
+}
+
+#[derive(Default)]
+struct SettleWaitDiag {
+    owner_token: u64,
+    owner_tid: Option<u32>,
+    owner_slot: Option<usize>,
+    prio_before: Option<i32>,
+    prio_after_boost: Option<i32>,
+    prio_after_tail: Option<i32>,
+    boost_ok: bool,
+    tail_ok: bool,
+    tail_reason: Option<&'static str>,
+    wait_rounds: u32,
+    saw_initial: bool,
+    saw_escalate: bool,
+}
+
+fn on_heap_pass_wait(owner: u64, escalate: bool) {
+    if !heap_pass_prio_inherit() {
+        return;
+    }
+    if escalate {
+        if crate::list::tail_boost_owner_token(owner) {
+            HEAP_PASS_TAIL_BOOSTS.fetch_add(1, Ordering::Relaxed);
+        }
+    } else if crate::list::boost_owner_token(owner, true) {
+        HEAP_PASS_PRIO_BOOSTS.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 fn defer_wait() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -6022,6 +6117,76 @@ mod heap_pass_tests {
                 w.join().unwrap();
             }
         });
+    }
+
+    #[test]
+    fn settle_wait_inherits_priority_immediately_and_escalates_after_timeout() {
+        use std::sync::Mutex;
+        let gate = HeapPassGate::new();
+        let events = Mutex::new(Vec::new());
+        let started = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let PassTurn::Run(owner) = gate.turn_with(9, true, || 0x101, |_, _| {}) else {
+                panic!("expected pass ownership");
+            };
+            assert_eq!(gate.owner.load(Ordering::Acquire), 0x101);
+            let waiter = scope.spawn(|| {
+                started.wait();
+                let res = gate.turn_with(9, true, || 0, |owner, escalate| {
+                    events.lock().unwrap().push((owner, escalate));
+                });
+                assert!(matches!(res, PassTurn::Done));
+            });
+            started.wait();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            owner.finish();
+            waiter.join().unwrap();
+        });
+        assert_eq!(gate.owner.load(Ordering::Acquire), 0);
+        let seen = events.into_inner().unwrap();
+        assert!(seen.contains(&(0x101, false)), "immediate inheritance missing: {seen:?}");
+        assert!(seen.contains(&(0x101, true)), "post-timeout escalation missing: {seen:?}");
+    }
+
+    #[test]
+    fn unwound_owner_clears_owner_token() {
+        let gate = HeapPassGate::new();
+        let result = std::panic::catch_unwind(|| {
+            let PassTurn::Run(_owner) = gate.turn_with(5, true, || 0x201, |_, _| {}) else {
+                panic!("expected pass ownership");
+            };
+            assert_eq!(gate.owner.load(Ordering::Acquire), 0x201);
+            panic!("simulated unwind");
+        });
+        assert!(result.is_err());
+        assert_eq!(gate.owner.load(Ordering::Acquire), 0);
+        assert_eq!(gate.in_flight.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn zero_owner_disables_wait_callback() {
+        let gate = HeapPassGate::new();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let started = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let PassTurn::Run(owner) = gate.turn_with(3, true, || 0, |_, _| {}) else {
+                panic!("expected pass ownership");
+            };
+            let waiter = scope.spawn(|| {
+                started.wait();
+                assert!(matches!(
+                    gate.turn_with(3, true, || 0, |_, _| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                    }),
+                    PassTurn::Done
+                ));
+            });
+            started.wait();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            owner.finish();
+            waiter.join().unwrap();
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }
 
@@ -9974,7 +10139,9 @@ impl State {
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
         let stamp = crate::frame::current().saturating_add(1);
-        match HEAP_PASS.turn(stamp, !defer_wait()) {
+        let wait = !defer_wait();
+        let _wait_guard = wait.then(crate::list::enter_heap_pass_wait);
+        match HEAP_PASS.turn_with(stamp, wait, current_heap_pass_owner, on_heap_pass_wait) {
             PassTurn::Done => {}
             PassTurn::Owed => {
                 self.heap_pass_owed = self.heap_pass_owed.max(stamp);
@@ -10011,9 +10178,81 @@ impl State {
             return;
         }
         let started = std::time::Instant::now();
-        let turn = HEAP_PASS.turn(owed, true);
+        let _wait_guard = crate::list::enter_heap_pass_wait();
+        let mut diag = SettleWaitDiag::default();
+        let turn = HEAP_PASS.turn_with(owed, true, current_heap_pass_owner, |owner, escalate| {
+            diag.wait_rounds = diag.wait_rounds.saturating_add(1);
+            if !heap_pass_prio_inherit() {
+                return;
+            }
+            if diag.owner_token == 0 {
+                diag.owner_token = owner;
+            }
+            if !escalate {
+                if !diag.saw_initial {
+                    diag.saw_initial = true;
+                    if let Some(snap) = crate::list::worker_prio_snapshot(owner) {
+                        diag.owner_tid = Some(snap.tid);
+                        diag.owner_slot = Some(snap.slot);
+                        diag.prio_before = snap.os_prio;
+                    }
+                    let ok = crate::list::boost_owner_token(owner, true);
+                    diag.boost_ok |= ok;
+                    if ok {
+                        HEAP_PASS_PRIO_BOOSTS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Some(snap) = crate::list::worker_prio_snapshot(owner) {
+                        diag.owner_tid = diag.owner_tid.or(Some(snap.tid));
+                        diag.owner_slot = diag.owner_slot.or(Some(snap.slot));
+                        diag.prio_after_boost = snap.os_prio;
+                    }
+                } else if crate::list::boost_owner_token(owner, true) {
+                    diag.boost_ok = true;
+                    HEAP_PASS_PRIO_BOOSTS.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                let (ok, reason) = crate::list::tail_boost_owner_token_diag(owner);
+                diag.tail_ok |= ok;
+                if ok {
+                    HEAP_PASS_TAIL_BOOSTS.fetch_add(1, Ordering::Relaxed);
+                }
+                if !diag.saw_escalate || ok {
+                    diag.saw_escalate = true;
+                    diag.tail_reason = Some(reason);
+                    if let Some(snap) = crate::list::worker_prio_snapshot(owner) {
+                        diag.owner_tid = diag.owner_tid.or(Some(snap.tid));
+                        diag.owner_slot = diag.owner_slot.or(Some(snap.slot));
+                        diag.prio_after_tail = snap.os_prio;
+                    }
+                }
+            }
+        });
+        let elapsed_us = started.elapsed().as_micros() as u64;
         HEAP_PASS_SETTLE_WAITS.fetch_add(1, Ordering::Relaxed);
-        HEAP_PASS_SETTLE_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        HEAP_PASS_SETTLE_MICROS.fetch_add(elapsed_us, Ordering::Relaxed);
+        if elapsed_us >= 25_000 {
+            let mem = crate::ram::memory();
+            tracing::info!(
+                waiter_tid = crate::host::thread_id(),
+                waited_us = elapsed_us,
+                rounds = diag.wait_rounds,
+                prio_inherit = heap_pass_prio_inherit(),
+                owner_token = diag.owner_token,
+                owner_tid = diag.owner_tid,
+                owner_slot = diag.owner_slot,
+                prio_before = diag.prio_before,
+                prio_after_boost = diag.prio_after_boost,
+                prio_after_tail = diag.prio_after_tail,
+                boost_ok = diag.boost_ok,
+                tail_ok = diag.tail_ok,
+                tail_reason = diag.tail_reason,
+                commit_free_mb = mem.map(|m| m.commit_free >> 20),
+                commit_limit_mb = mem.map(|m| m.commit_limit >> 20),
+                low_ram = crate::heaps::low_ram(),
+                upload_spares = crate::heaps::upload_spares_now(),
+                "heap pass: slow settle wait"
+            );
+        }
         if let PassTurn::Run(pass) = turn
             && heap_this != 0
         {
@@ -10032,6 +10271,7 @@ impl State {
         pass: PassRun<'_>,
     ) {
         let started = std::time::Instant::now();
+        let cycles_before = crate::list::current_thread_cycles();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
         // Per host heap: what each slot's buffer view reads, kept from pass
@@ -10119,6 +10359,13 @@ impl State {
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         let mut remade_count = 0usize;
+        let loop_started = std::time::Instant::now();
+        let collect_us = loop_started.duration_since(started).as_micros() as u64;
+        let detail_slots = slots.len() >= 64;
+        let mut mirror_us = 0u64;
+        let mut picks_us = 0u64;
+        let mut max_slot_us = 0u64;
+        let mut max_slot_remade = false;
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -10127,10 +10374,12 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
+            let t0 = detail_slots.then(std::time::Instant::now);
             let (mirrored, entry, remade) = handle.map_or(
                 (Mirrored::Resolved(None), None, false),
                 |handle| host.mirror_for_heap_pass_entry(index, handle),
             );
+            let t1 = t0.map(|_| std::time::Instant::now());
             if remade {
                 remade_count += 1;
             }
@@ -10212,11 +10461,27 @@ impl State {
                 }
                 now
             });
+            if let (Some(t0), Some(t1)) = (t0, t1) {
+                let t2 = std::time::Instant::now();
+                let m_us = t1.duration_since(t0).as_micros() as u64;
+                let p_us = t2.duration_since(t1).as_micros() as u64;
+                mirror_us += m_us;
+                picks_us += p_us;
+                let slot_us = m_us + p_us;
+                if slot_us > max_slot_us {
+                    max_slot_us = slot_us;
+                    max_slot_remade = remade;
+                }
+            }
         }
+        let spans_started = std::time::Instant::now();
+        let loop_us = spans_started.duration_since(loop_started).as_micros() as u64;
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans();
         drop(kept);
+        let defer_started = std::time::Instant::now();
+        let spans_us = defer_started.duration_since(spans_started).as_micros() as u64;
         // The pass itself is gated to once per frame above, so every copy's
         // span is already refreshed at most once a frame (including unwatched
         // memory, which must be refreshed every frame so streamed geometry is
@@ -10244,11 +10509,40 @@ impl State {
             let (shadow, from, to) = &spans[i];
             shadow.note_owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
+        let defer_us = defer_started.elapsed().as_micros() as u64;
         pass.finish();
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        let thread_cycles = cycles_before.and_then(|before| crate::list::current_thread_cycles()?.checked_sub(before));
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        HEAP_BUFFER_MICROS.fetch_add(elapsed_us, Ordering::Relaxed);
+        if elapsed_us >= 25_000 {
+            tracing::info!(
+                elapsed_ms = elapsed_us as f64 / 1e3,
+                collect_ms = collect_us as f64 / 1e3,
+                loop_ms = loop_us as f64 / 1e3,
+                mirror_ms = detail_slots.then(|| mirror_us as f64 / 1e3),
+                picks_ms = detail_slots.then(|| picks_us as f64 / 1e3),
+                max_slot_ms = detail_slots.then(|| max_slot_us as f64 / 1e3),
+                max_slot_remade = detail_slots.then_some(max_slot_remade),
+                spans_ms = spans_us as f64 / 1e3,
+                defer_ms = defer_us as f64 / 1e3,
+                thread_cycles,
+                cycles_per_ns = thread_cycles.map(|c| c as f64 / (elapsed_us.max(1) as f64 * 1e3)),
+                all_slots = all,
+                slots = slots.len(),
+                written = why[0],
+                released = why[1],
+                stage_changes = why[2],
+                remade = remade_count,
+                views,
+                copies = spans.len(),
+                tid = crate::host::thread_id(),
+                prio_inherit = heap_pass_prio_inherit(),
+                "heap pass: slow run_heap_pass"
+            );
+        }
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);

@@ -1747,3 +1747,101 @@ fn a_pinned_generator_still_warns_when_it_is_not_loaded() {
         assert!(v.info.notice.as_ref().unwrap().contains("not installed"));
     }
 }
+
+#[test]
+fn legacy_settings_ini_preserves_existing_values_when_saving_v091_controls() {
+    if !isolated(&[("LARP_PERF_OVERLAY", "")]) { return }
+    use larp_gpu::overlay::perf::{self, Size};
+    let path = std::env::temp_dir().join(format!("larp-legacy-v091-{}.ini", std::process::id()));
+    let legacy = "\
+; Existing profile comment
+[picture]
+; Keep upscaler comment
+upscaler = xess ; inline note
+upscaler_mode = ultra quality
+upscaler_sharpening = 0.2
+texture_sharpness = soft
+anisotropic_filtering = on
+full_reflections = on
+frame_generation = 2x
+frame_generator = xess
+";
+    std::fs::write(&path, legacy).unwrap();
+    crate::settings::load(path.clone());
+    assert_eq!(perf::size(), Size::Off);
+
+    // Exercise F9 cycle flow (Off -> Simple -> Full -> Off) persisting cleanly.
+    for (mode, saved_text) in [
+        (Size::Simple, "perf_overlay = simple"),
+        (Size::Full, "perf_overlay = full"),
+        (Size::Off, "perf_overlay = default"),
+    ] {
+        cycle_overlay();
+        assert_eq!(perf::size(), mode);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(saved_text), "expected `{saved_text}` in:\n{text}");
+        crate::settings::load(path.clone());
+        assert_eq!(perf::size(), mode);
+    }
+
+    // Leave Simple enabled and save remaining v0.9.1 controls through the menu.
+    cycle_overlay();
+    assert_eq!(perf::size(), Size::Simple);
+    let mut guard = state();
+    let s = guard.as_mut().unwrap();
+    s.menu.open = true;
+    for (key, value) in [
+        ("panel_scale", "125%"),
+        ("panel_position", "bottom-right"),
+        ("menu_scale", "90%"),
+        ("overlay_opacity", "65%"),
+        ("perf_alerts", "always"),
+        ("panel_key", "f12"),
+        ("menu_key", "f2"),
+        ("first_person_key", "off"),
+        ("texture_sharpness", "soft"),
+    ] {
+        let idx = s.opts.iter().position(|o| o.def.key == key).unwrap();
+        let choice_idx = s.opts[idx].def.choices.iter().position(|c| c.text == value).unwrap();
+        change::change(s, idx, Some(choice_idx));
+    }
+    drop(guard);
+
+    let saved = std::fs::read_to_string(&path).unwrap();
+    for intact in [
+        "; Existing profile comment",
+        "; Keep upscaler comment",
+        "upscaler = xess ; inline note",
+        "upscaler_mode = ultra quality",
+        "upscaler_sharpening = 0.2",
+        "texture_sharpness = soft",
+        "anisotropic_filtering = on",
+        "full_reflections = on",
+        "frame_generation = 2x",
+        "frame_generator = xess",
+        "perf_overlay = simple",
+        "panel_scale = 125%",
+        "panel_position = bottom-right",
+        "menu_scale = 90%",
+        "overlay_opacity = 65%",
+        "perf_alerts = always",
+        "panel_key = f12",
+        "menu_key = f2",
+        "first_person_key = off",
+    ] {
+        assert!(saved.contains(intact), "missing `{intact}` in:\n{saved}");
+    }
+
+    crate::settings::load(path.clone());
+    assert_eq!(perf::size(), Size::Simple);
+    assert_eq!(overlay::panel_scale(), 125);
+    assert_eq!(overlay::panel_position(), overlay::PanelPosition::BottomRight);
+    assert_eq!(overlay::menu_scale(), 90);
+    assert_eq!(overlay::overlay_opacity(), 65);
+    assert_eq!(overlay::advisor::mode(), overlay::advisor::Mode::Always);
+    assert!(crate::modules::gameinput::is_perf_key(0x7b));
+    assert_eq!(crate::modules::gameinput::menu_key(), 0x71);
+    assert!(!crate::modules::gameinput::shortcut(0x76));
+
+    std::fs::remove_file(path).unwrap();
+}

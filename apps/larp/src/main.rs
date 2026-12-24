@@ -320,6 +320,8 @@ fn main() -> Result<()> {
         }
     }
     let _log_flush = LogFlushGuard;
+    let _ = larp_core::large_pages::init();
+    larp_core::large_pages::log_guest_startup();
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(

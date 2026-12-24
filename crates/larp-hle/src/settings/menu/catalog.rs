@@ -407,7 +407,7 @@ options! {
             .slider().when(|v| v("upscaler") > 0.0),
         "upscaler_sharpener" => row("Sharpening filter",
             "RCAS and NIS work with DLSS and FSR. CAS needs DLSS.")
-            .when(|v| v("upscaler") > 0.0 && v("upscaler_sharpening") > 0.0),
+            .when(|v| matches!(v("upscaler") as u32, 1 | 2) && v("upscaler_sharpening") > 0.0),
         "ray_reconstruction" => row("Ray Reconstruction",
             "Uses DLSS to clean up noise in ray-traced reflections and shadows. Uses more VRAM."),
         "raw_reflections" => row("Raw reflections",
@@ -1048,7 +1048,7 @@ mod tests {
                     "upscaler_sharpening" => strength,
                     _ => panic!("unexpected dependency {key}"),
                 });
-                assert_eq!(shown, upscaler > 0.0 && strength > 0.0);
+                assert_eq!(shown, matches!(upscaler as u32, 1 | 2) && strength > 0.0);
             }
         }
     }

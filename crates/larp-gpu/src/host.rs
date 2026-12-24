@@ -11191,6 +11191,7 @@ const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
 const WHY_RUN: usize = 7;
 const WHY_MOST: usize = 8;
+const WHY_PRESENT_INFLIGHT: usize = 9;
 const WHY_FENCE: usize = 10;
 
 /// Since the last frame-rate line: submissions sent without a wait;
@@ -14734,6 +14735,15 @@ impl Host {
         // Each texture moves once to the copy state and once out of it.
         // A texture with no host copy has no work to record.
         let mut seen = FastSet::default();
+        if drained.uploads.len() >= 16 {
+            let mut burst_seen = FastSet::default();
+            let pending: Vec<_> = drained.uploads.iter().rev()
+                .map(|u| &u.hosted)
+                .filter(|h| h.made().is_none() && !h.unmade() && burst_seen.insert(std::sync::Arc::as_ptr(h) as usize))
+                .cloned()
+                .collect();
+            crate::mips::prepare_hosted_burst(&pending);
+        }
         let textures: Vec<_> = drained.uploads.iter()
             .map(|u| &*u.hosted)
             .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
@@ -21979,6 +21989,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
+        let fallback_t0 = std::time::Instant::now();
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
             self.device
@@ -21995,6 +22006,18 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        let fallback_us = fallback_t0.elapsed().as_micros() as u64;
+        if fallback_us >= 5_000 {
+            tracing::warn!(
+                size_kb = size >> 10,
+                fallback_ms = fallback_us as f64 / 1e3,
+                ok = made.is_ok(),
+                tid = thread_id(),
+                low_ram = crate::heaps::low_ram(),
+                upload_spares = crate::heaps::upload_spares_now(),
+                "upload buffer: slow committed fallback"
+            );
+        }
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
@@ -23183,7 +23206,7 @@ impl Host {
                 while let Some(oldest) = oldest_excess_flight(&p.ahead, finished, limit) {
                     // The relay publishes FINISHED before waking us. relay_wait
                     // accounts the GPU wait without draining unrelated flights.
-                    relay_wait(WHY_MOST, |_| FINISHED.load(Ordering::Acquire) >= oldest);
+                    relay_wait(WHY_PRESENT_INFLIGHT, |_| FINISHED.load(Ordering::Acquire) >= oldest);
                     finished = FINISHED.load(Ordering::Acquire);
                 }
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;

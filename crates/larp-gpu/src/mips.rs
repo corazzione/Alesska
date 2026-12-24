@@ -1624,29 +1624,25 @@ pub fn landed(into: Destination, ok: bool) {
 /// so the helpers work from the back. Hosted::texture uses a OnceLock.
 /// The drain still resolves every reference and owns the command order.
 /// Adapted from larpcity/larp#5698, including VODKA's GPU detile ops.
-pub(crate) fn prepare_burst(ops: &[Op]) {
-    const MIN_BATCH: usize = 64;
-    if ops.len() < MIN_BATCH {
-        return;
-    }
-    let mut seen = crate::host::FastSet::default();
-    let mut pending = Vec::new();
-    let mut note = |h: &Arc<Hosted>| {
-        if h.made().is_none() && !h.unmade() && seen.insert(Arc::as_ptr(h) as usize) {
-            pending.push(h.clone());
-        }
-    };
-    for op in ops.iter().rev() {
-        match op {
-            Op::Copy { from, into, .. } => {
-                note(into);
-                note(from);
-            }
-            Op::GpuUpload { into, .. } | Op::Upload { into, .. } => note(into),
-            Op::Shows { hosted, .. } => note(hosted),
-        }
-    }
-    if pending.len() < MIN_BATCH {
+const MIPS_BURST_MIN_DEFAULT: usize = 16;
+
+fn parse_mips_burst_min(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(MIPS_BURST_MIN_DEFAULT)
+        .clamp(4, 256)
+}
+
+fn mips_burst_min() -> usize {
+    static MIN: OnceLock<usize> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        let min_batch = parse_mips_burst_min(std::env::var("LARP_MIPS_BURST_MIN").ok().as_deref());
+        tracing::info!(min_batch, "perf: mips parallel burst threshold (LARP_MIPS_BURST_MIN)");
+        min_batch
+    })
+}
+
+pub(crate) fn prepare_hosted_burst(pending: &[Arc<Hosted>]) {
+    if pending.len() < mips_burst_min() {
         return;
     }
 
@@ -1669,6 +1665,31 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
     }
 }
 
+pub(crate) fn prepare_burst(ops: &[Op]) {
+    let min_batch = mips_burst_min();
+    if ops.len() < min_batch {
+        return;
+    }
+    let mut seen = crate::host::FastSet::default();
+    let mut pending = Vec::new();
+    let mut note = |h: &Arc<Hosted>| {
+        if h.made().is_none() && !h.unmade() && seen.insert(Arc::as_ptr(h) as usize) {
+            pending.push(h.clone());
+        }
+    };
+    for op in ops.iter().rev() {
+        match op {
+            Op::Copy { from, into, .. } => {
+                note(into);
+                note(from);
+            }
+            Op::GpuUpload { into, .. } | Op::Upload { into, .. } => note(into),
+            Op::Shows { hosted, .. } => note(hosted),
+        }
+    }
+    prepare_hosted_burst(&pending);
+}
+
 fn burst_workers(cpus: usize) -> usize {
     (cpus / 2).saturating_sub(1).min(3)
 }
@@ -1681,6 +1702,21 @@ fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
     assert_eq!(burst_workers(6), 2);
     assert_eq!(burst_workers(12), 3);
     assert_eq!(burst_workers(64), 3);
+}
+
+#[test]
+fn mips_burst_min_and_land_wait_parsers_clamp_safely() {
+    assert_eq!(parse_mips_burst_min(None), MIPS_BURST_MIN_DEFAULT);
+    assert_eq!(parse_mips_burst_min(Some("bad")), MIPS_BURST_MIN_DEFAULT);
+    assert_eq!(parse_mips_burst_min(Some("1")), 4);
+    assert_eq!(parse_mips_burst_min(Some("32")), 32);
+    assert_eq!(parse_mips_burst_min(Some("999")), 256);
+
+    assert_eq!(parse_land_wait_ms(None), LAND_WAIT_DEFAULT_MS);
+    assert_eq!(parse_land_wait_ms(Some("bad")), LAND_WAIT_DEFAULT_MS);
+    assert_eq!(parse_land_wait_ms(Some("0")), 0);
+    assert_eq!(parse_land_wait_ms(Some("20")), 20);
+    assert_eq!(parse_land_wait_ms(Some("999")), LAND_WAIT_MAX_MS);
 }
 
 enum TextureJob {
@@ -3637,7 +3673,24 @@ struct LoadedJob {
 static PENDING_LOADED: Mutex<FastMap<usize, Arc<LoadedJob>>> = Mutex::new(FastMap::with_hasher(FastHash::new()));
 static NEEDED: Mutex<Vec<Arc<LoadedJob>>> = Mutex::new(Vec::new());
 static NEEDED_ANY: AtomicBool = AtomicBool::new(false);
-const LAND_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+const LAND_WAIT_MAX_MS: u64 = 50;
+const LAND_WAIT_DEFAULT_MS: u64 = 12;
+
+fn parse_land_wait_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(LAND_WAIT_DEFAULT_MS)
+        .clamp(0, LAND_WAIT_MAX_MS)
+}
+
+fn land_wait() -> std::time::Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let land_wait_ms = *MS.get_or_init(|| {
+        let ms = parse_land_wait_ms(std::env::var("LARP_MIPS_LAND_WAIT_MS").ok().as_deref());
+        tracing::info!(land_wait_ms = ms, "perf: mips land_needed wait budget (LARP_MIPS_LAND_WAIT_MS)");
+        ms
+    });
+    std::time::Duration::from_millis(land_wait_ms)
+}
 static LAND_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static VIEWS_BEFORE_COPY: AtomicU64 = AtomicU64::new(0);
 pub(crate) static UNLANDED_VIEWS: AtomicU64 = AtomicU64::new(0);
@@ -3694,7 +3747,7 @@ pub(crate) fn land_needed() {
     if !NEEDED_ANY.load(Acquire) {
         return;
     }
-    let deadline = Instant::now() + LAND_WAIT;
+    let deadline = Instant::now() + land_wait();
     let jobs = {
         let mut jobs = NEEDED.lock().unwrap_or_else(|e| e.into_inner());
         // Views made during this drain belong to the next one, even if
@@ -5025,7 +5078,7 @@ mod loaded_tests {
         land_needed();
         let elapsed = start.elapsed();
         assert_eq!(LAND_TIMEOUTS.load(Relaxed), before + 1);
-        assert!(elapsed >= LAND_WAIT && elapsed < LAND_WAIT * 10, "{elapsed:?}");
+        assert!(elapsed >= land_wait() && elapsed < land_wait() * 10, "{elapsed:?}");
         assert!(take().is_empty() && hosted.unlanded());
         resume.send(()).unwrap();
         assert_uploaded(worker.join().unwrap(), &hosted);

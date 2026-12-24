@@ -1082,28 +1082,47 @@ impl Pass {
     }
 }
 
-/// For the settings menu: which sharpener runs, or why none.
-pub fn status() -> String {
-    let mode = mode();
-    if strength() <= 0.0 {
+fn status_for(
+    upscaler: u32,
+    mode: Mode,
+    strength: f32,
+    given_up: Option<&str>,
+    last_request: u64,
+    hdr: bool,
+) -> String {
+    if strength <= 0.0 {
         return format!("Off (filter: {}).", mode.label());
     }
-    let backend = match crate::dlss::upscaler() {
+    let backend = match upscaler {
         crate::dlss::DLSS => "DLSS",
         crate::dlss::FSR if mode == Mode::Nis => "FSR",
         crate::dlss::FSR => return "FSR's own sharpening (RCAS).".to_owned(),
+        crate::dlss::XESS => return "XeSS is not sharpened.".to_owned(),
         _ => return "The title's own upscaler is not sharpened.".to_owned(),
     };
-    if let Some(why) = GIVEN_UP[mode as usize].get() {
+    if let Some(why) = given_up {
         let fallback = if backend == "FSR" { " Using FSR's own RCAS." } else { "" };
         return format!("{} failed: {why}.{fallback}", mode.label());
     }
-    if LAST_REQUEST.load(Relaxed) != 0 {
-        let space = if HDR.load(Relaxed) { "linear HDR" } else { "SDR" };
+    if last_request != 0 {
+        let space = if hdr { "linear HDR" } else { "SDR" };
         format!("{} on {backend}'s picture ({space}).", mode.label())
     } else {
         format!("{} on {backend}'s picture.", mode.label())
     }
+}
+
+/// For the settings menu: which sharpener runs, or why none.
+pub fn status() -> String {
+    let mode = mode();
+    status_for(
+        crate::dlss::upscaler(),
+        mode,
+        strength(),
+        GIVEN_UP[mode as usize].get().map(String::as_str),
+        LAST_REQUEST.load(Relaxed),
+        HDR.load(Relaxed),
+    )
 }
 
 /// The report's line (diagnostics builds), once a filter was requested.
@@ -2071,5 +2090,53 @@ mod tests {
             let _ = CloseHandle(event);
             assert!(ran_hdr_f32 && ran_hdr_f16, "mandatory HDR float formats must be tested on D3D12");
         }
+    }
+
+    #[test]
+    fn status_reports_each_upscaler_backend_accurately() {
+        assert_eq!(
+            status_for(crate::dlss::DLSS, Mode::Rcas, 0.0, None, 0, false),
+            "Off (filter: AMD RCAS)."
+        );
+        assert_eq!(
+            status_for(crate::dlss::OWN, Mode::Rcas, 0.2, None, 0, false),
+            "The title's own upscaler is not sharpened."
+        );
+        assert_eq!(
+            status_for(crate::dlss::XESS, Mode::Rcas, 0.2, None, 0, false),
+            "XeSS is not sharpened."
+        );
+        assert_eq!(
+            status_for(crate::dlss::XESS, Mode::Nis, 0.5, None, 10, true),
+            "XeSS is not sharpened."
+        );
+        assert_eq!(
+            status_for(crate::dlss::FSR, Mode::Rcas, 0.2, None, 0, false),
+            "FSR's own sharpening (RCAS)."
+        );
+        assert_eq!(
+            status_for(crate::dlss::FSR, Mode::Cas, 0.2, None, 0, false),
+            "FSR's own sharpening (RCAS)."
+        );
+        assert_eq!(
+            status_for(crate::dlss::FSR, Mode::Nis, 0.2, None, 0, false),
+            "NVIDIA NIS on FSR's picture."
+        );
+        assert_eq!(
+            status_for(crate::dlss::FSR, Mode::Nis, 0.2, None, 5, true),
+            "NVIDIA NIS on FSR's picture (linear HDR)."
+        );
+        assert_eq!(
+            status_for(crate::dlss::FSR, Mode::Nis, 0.2, Some("boom"), 0, false),
+            "NVIDIA NIS failed: boom. Using FSR's own RCAS."
+        );
+        assert_eq!(
+            status_for(crate::dlss::DLSS, Mode::Cas, 0.3, None, 1, false),
+            "AMD CAS on DLSS's picture (SDR)."
+        );
+        assert_eq!(
+            status_for(crate::dlss::DLSS, Mode::Rcas, 0.3, Some("err"), 0, false),
+            "AMD RCAS failed: err."
+        );
     }
 }

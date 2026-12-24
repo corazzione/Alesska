@@ -1559,10 +1559,27 @@ pub(crate) fn unpack_owner(packed: u64) -> Option<(usize, u64)> {
 #[cfg(windows)]
 fn duplicate_current_thread_handle() -> usize {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, THREAD_SET_INFORMATION};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
+    };
     let mut handle: HANDLE = std::ptr::null_mut();
     // SAFETY: pseudo-handles refer to the current process/thread. The slot
     // owns the duplicate until the worker registration drops.
+    let ok = unsafe {
+        let proc = GetCurrentProcess();
+        DuplicateHandle(
+            proc,
+            GetCurrentThread(),
+            proc,
+            &raw mut handle,
+            THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
+            0,
+            0,
+        )
+    };
+    if ok != 0 {
+        return handle as usize;
+    }
     let ok = unsafe {
         let proc = GetCurrentProcess();
         DuplicateHandle(
@@ -1583,6 +1600,24 @@ fn duplicate_current_thread_handle() -> usize {
         DuplicateHandle(proc, GetCurrentThread(), proc, &raw mut handle, 0, 0, DUPLICATE_SAME_ACCESS)
     };
     if ok != 0 { handle as usize } else { 0 }
+}
+
+#[cfg(windows)]
+fn get_thread_priority_os(handle: usize) -> Option<i32> {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::GetThreadPriority;
+    if handle == 0 {
+        return None;
+    }
+    // SAFETY: `handle` is a live duplicated worker handle guarded by `ctrl`.
+    // THREAD_PRIORITY_ERROR_RETURN is i32::MAX.
+    let prio = unsafe { GetThreadPriority(handle as HANDLE) };
+    (prio != i32::MAX).then_some(prio)
+}
+
+#[cfg(not(windows))]
+fn get_thread_priority_os(_handle: usize) -> Option<i32> {
+    None
 }
 
 #[cfg(not(windows))]
@@ -1638,7 +1673,11 @@ impl Drop for WorkerRegistration<'_> {
     fn drop(&mut self) {
         // Serialize removal with external SetThreadPriority calls. No stale
         // waiter can reach a closed (possibly recycled) handle.
-        let handle = std::mem::take(&mut held(&self.0.ctrl).handle);
+        let handle = {
+            let mut ctrl = held(&self.0.ctrl);
+            ctrl.tid = 0;
+            std::mem::take(&mut ctrl.handle)
+        };
         #[cfg(windows)]
         if handle != 0 {
             // SAFETY: this is the unique duplicate removed from the slot.
@@ -1649,6 +1688,7 @@ impl Drop for WorkerRegistration<'_> {
 
 struct WorkerCtrl {
     handle: usize,
+    tid: u32,
     boosted: bool,
     compiling: bool,
     tail: Option<TailPermit>,
@@ -1664,6 +1704,7 @@ struct WorkerCtrl {
 pub(crate) struct WorkerSlot {
     epoch: AtomicU64,
     boosted: AtomicBool,
+    waiting_heap_pass: AtomicBool,
     ctrl: Mutex<WorkerCtrl>,
 }
 
@@ -1672,7 +1713,8 @@ impl WorkerSlot {
         Self {
             epoch: AtomicU64::new(0),
             boosted: AtomicBool::new(false),
-            ctrl: Mutex::new(WorkerCtrl { handle: 0, boosted: false, compiling: false, tail: None }),
+            waiting_heap_pass: AtomicBool::new(false),
+            ctrl: Mutex::new(WorkerCtrl { handle: 0, tid: 0, boosted: false, compiling: false, tail: None }),
         }
     }
 
@@ -1680,6 +1722,7 @@ impl WorkerSlot {
         let mut ctrl = held(&self.ctrl);
         debug_assert_eq!(ctrl.handle, 0);
         ctrl.handle = duplicate_current_thread_handle();
+        ctrl.tid = crate::host::thread_id();
         WorkerRegistration(self)
     }
 
@@ -1961,7 +2004,75 @@ impl TailBoost {
         true
     }
 
-    /// Called after end_recording on the worker. If the streaming budget
+    /// Transitive tail elevation for a worker currently holding `HEAP_PASS`
+    /// while a submission or required closer blocks waiting on it.
+    fn timed_out_token(
+        &self, token: u64, slots: &[WorkerSlot], set: impl FnOnce(usize, bool) -> bool,
+    ) -> bool {
+        let Some((slot, epoch)) = unpack_owner(token) else { return false };
+        let Some(worker) = slots.get(slot) else { return false };
+        if epoch & 1 == 0 || self.owner.load(Relaxed) != 0 || self.writers.load(Relaxed) != 0 {
+            return false;
+        }
+        // Never wait for a worker to give up its priority lock on this path.
+        let Ok(mut ctrl) = worker.ctrl.try_lock() else { return false };
+        if !ctrl.boosted || ctrl.compiling || ctrl.handle == 0
+            || self.owner.compare_exchange(0, token, SeqCst, Relaxed).is_err()
+        {
+            return false;
+        }
+        if worker.epoch.load(SeqCst) != epoch || self.writers.load(SeqCst) != 0 || !set(ctrl.handle, true) {
+            self.owner.store(0, Release);
+            return false;
+        }
+        ctrl.tail = Some(TailPermit(self.owner.clone()));
+        self.grants.fetch_add(1, Relaxed);
+        true
+    }
+
+    /// Best-effort diagnostic explaining why a `timed_out` or `timed_out_token`
+    /// attempt did not grant the +2 tail boost. Called only on slow stalls.
+    fn reject_reason(
+        &self, token: u64, rec: Option<&Recording>, prefix: bool, slots: &[WorkerSlot],
+    ) -> &'static str {
+        let Some((slot, epoch)) = unpack_owner(token) else { return "no_owner" };
+        if epoch & 1 == 0 {
+            return "even_epoch";
+        }
+        let Some(worker) = slots.get(slot) else { return "bad_slot" };
+        let cur = self.owner.load(Acquire);
+        if cur != 0 {
+            return if cur == token { "held_by_self" } else { "held_by_other" };
+        }
+        if self.writers.load(Acquire) != 0 {
+            return "writer_active";
+        }
+        if let Some(rec) = rec {
+            if !rec.required.load(Acquire) {
+                return "not_required";
+            }
+            if rec.owner.load(Acquire) != token {
+                return "owner_changed";
+            }
+            if rec.done() || (prefix && rec.cut.load(Acquire)) {
+                return "done_or_cut";
+            }
+        }
+        let Ok(ctrl) = worker.ctrl.try_lock() else { return "lock_busy" };
+        if !ctrl.boosted {
+            return "not_boosted";
+        }
+        if ctrl.compiling {
+            return "compiling";
+        }
+        if ctrl.handle == 0 {
+            return "no_handle";
+        }
+        if worker.epoch.load(Acquire) != epoch {
+            return "epoch_changed";
+        }
+        "os_failed"
+    }
     /// already brought it to NORMAL there is nothing to restore. Never
     /// adjust BOOSTED_WORKERS for the +1 <-> +2 transition.
     fn finish(
@@ -2390,6 +2501,96 @@ fn boost_owner(rec: &Recording, blocked: bool) {
     if let Some((slot, ep)) = unpack_owner(packed) {
         WORKER_SLOTS[slot].boost_if_epoch(ep, false, blocked);
     }
+}
+
+pub(crate) struct HeapPassWaitGuard(Option<usize>);
+
+impl Drop for HeapPassWaitGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0 {
+            WORKER_SLOTS[slot].waiting_heap_pass.store(false, Release);
+        }
+    }
+}
+
+pub(crate) fn enter_heap_pass_wait() -> HeapPassWaitGuard {
+    let slot = SHARD.get();
+    if slot < MOST_THREADS {
+        WORKER_SLOTS[slot].waiting_heap_pass.store(true, Release);
+        HeapPassWaitGuard(Some(slot))
+    } else {
+        HeapPassWaitGuard(None)
+    }
+}
+
+pub(crate) fn current_worker_owner() -> u64 {
+    let slot = SHARD.get();
+    if slot >= MOST_THREADS {
+        return 0;
+    }
+    let ep = WORKER_SLOTS[slot].epoch.load(Acquire);
+    if ep & 1 == 1 { pack_owner(slot, ep) } else { 0 }
+}
+
+pub(crate) fn boost_owner_token(packed: u64, blocked: bool) -> bool {
+    if priority_mode().peak_priority() == 0 {
+        return false;
+    }
+    let Some((slot, ep)) = unpack_owner(packed) else { return false };
+    if slot >= MOST_THREADS {
+        return false;
+    }
+    WORKER_SLOTS[slot].boost_if_epoch(ep, false, blocked)
+}
+
+pub(crate) fn current_thread_cycles() -> Option<u64> {
+    trace::thread_cycles()
+}
+
+pub(crate) struct WorkerPrioSnapshot {
+    pub tid: u32,
+    pub slot: usize,
+    pub os_prio: Option<i32>,
+}
+
+pub(crate) fn worker_prio_snapshot(packed: u64) -> Option<WorkerPrioSnapshot> {
+    let (slot, ep) = unpack_owner(packed)?;
+    if slot >= MOST_THREADS || ep & 1 == 0 {
+        return None;
+    }
+    let worker = &WORKER_SLOTS[slot];
+    let ctrl = worker.ctrl.try_lock().ok()?;
+    if worker.epoch.load(Acquire) != ep {
+        return None;
+    }
+    Some(WorkerPrioSnapshot {
+        tid: ctrl.tid,
+        slot,
+        os_prio: get_thread_priority_os(ctrl.handle),
+    })
+}
+
+pub(crate) fn tail_boost_owner_token_diag(packed: u64) -> (bool, &'static str) {
+    if SUBMITTING.load(Acquire) == 0 {
+        return (false, "not_submitting");
+    }
+    let Some(tail) = tail_boost() else { return (false, "disabled") };
+    let _ = boost_owner_token(packed, true);
+    if tail.timed_out_token(packed, &WORKER_SLOTS, set_tail_priority_os) {
+        (true, "granted")
+    } else {
+        (false, tail.reject_reason(packed, None, false, &WORKER_SLOTS))
+    }
+}
+
+pub(crate) fn tail_boost_owner_token(packed: u64) -> bool {
+    tail_boost_owner_token_diag(packed).0
+}
+
+fn effective_tail_target(target_token: u64, slots: &[WorkerSlot], heap_pass_owner: u64) -> Option<u64> {
+    let (slot, _) = unpack_owner(target_token)?;
+    let waiting = slots.get(slot)?.waiting_heap_pass.load(Acquire);
+    (waiting && heap_pass_owner != 0 && heap_pass_owner != target_token).then_some(heap_pass_owner)
 }
 
 fn wake_workers(wake_count: usize) {
@@ -4210,6 +4411,9 @@ impl Batch {
         let mut inline_lists = 0usize;
         let mut waits = 0usize;
         let mut tail_boosts = 0usize;
+        let mut hp_tail_redirects = 0usize;
+        let mut last_tail_reject: Option<&'static str> = None;
+        let hp_start = (threshold != 0).then(crate::draw::heap_pass_diag_snapshot);
         let incomplete = pending.len();
         if !pending.is_empty() || !placed.waits.is_empty() {
             let _noted = crate::stall::doing(crate::stall::Doing::ListsLeft, incomplete as u64);
@@ -4342,10 +4546,26 @@ impl Batch {
                     }
                     if !notified {
                         check_ready = steal;
-                        if let Some((tail, token)) = candidate
-                            && tail.timed_out(target, token, gap.is_some(), &WORKER_SLOTS, set_tail_priority_os)
-                        {
-                            tail_boosts += 1;
+                        if let Some((tail, token)) = candidate {
+                            if let Some(hp_owner) =
+                                effective_tail_target(token, &WORKER_SLOTS, crate::draw::heap_pass_owner())
+                            {
+                                let _ = boost_owner_token(hp_owner, true);
+                                if tail.timed_out_token(hp_owner, &WORKER_SLOTS, set_tail_priority_os) {
+                                    tail_boosts += 1;
+                                    hp_tail_redirects += 1;
+                                } else if threshold != 0 {
+                                    last_tail_reject =
+                                        Some(tail.reject_reason(hp_owner, None, false, &WORKER_SLOTS));
+                                }
+                            } else if tail.timed_out(
+                                target, token, gap.is_some(), &WORKER_SLOTS, set_tail_priority_os,
+                            ) {
+                                tail_boosts += 1;
+                            } else if threshold != 0 {
+                                last_tail_reject =
+                                    Some(tail.reject_reason(token, Some(target), gap.is_some(), &WORKER_SLOTS));
+                            }
                         }
                     }
                 }
@@ -4377,11 +4597,34 @@ impl Batch {
         let total_us = (thin_t0.elapsed().as_micros() as u64).saturating_sub(send_us);
         crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
         if threshold != 0 && total_us >= threshold {
+            let (hp_settle_waits, hp_settle_us, hp_prio_boosts, hp_tail_boosts) =
+                if let Some((w0, us0, pb0, tb0)) = hp_start {
+                    let (w1, us1, pb1, tb1) = crate::draw::heap_pass_diag_snapshot();
+                    (
+                        w1.saturating_sub(w0),
+                        us1.saturating_sub(us0),
+                        pb1.saturating_sub(pb0),
+                        tb1.saturating_sub(tb0),
+                    )
+                } else {
+                    (0, 0, 0, 0)
+                };
+            let mem = crate::ram::memory();
             tracing::info!(
                 total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
                 lists,
                 other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
                 tail_boosts = (tail_boosts != 0).then_some(tail_boosts),
+                hp_tail_redirects = (hp_tail_redirects != 0).then_some(hp_tail_redirects),
+                hp_prio_boosts = (hp_prio_boosts != 0).then_some(hp_prio_boosts),
+                hp_tail_boosts = (hp_tail_boosts != 0).then_some(hp_tail_boosts),
+                hp_settle_waits = (hp_settle_waits != 0).then_some(hp_settle_waits),
+                hp_settle_us = (hp_settle_us != 0).then_some(hp_settle_us),
+                tail_reject = (tail_boosts == 0).then_some(last_tail_reject).flatten(),
+                commit_free_mb = mem.map(|m| m.commit_free >> 20),
+                commit_limit_mb = mem.map(|m| m.commit_limit >> 20),
+                low_ram = crate::heaps::low_ram(),
+                upload_spares = crate::heaps::upload_spares_now(),
                 "deferred lists: submission time on the calling thread"
             );
             if let Some(t) = last_done {
@@ -6947,6 +7190,136 @@ mod scheduler_tests {
                 slots[0].end_recording();
             }
         }
+    }
+
+    #[test]
+    fn tail_boost_token_upgrades_background_owner_and_releases_on_finish() {
+        let tail = TailBoost::default();
+        let slots = [WorkerSlot::new(), WorkerSlot::new()];
+        // Background worker (no Recording::required) boosted to +1.
+        let (_bg_rec, token) = tail_candidate(&slots, 0);
+        _bg_rec.required.store(false, Release);
+        let (_other_rec, other_token) = tail_candidate(&slots, 1);
+
+        // Respects table writer exclusion.
+        {
+            let _writer = tail.writer();
+            assert!(!tail.timed_out_token(token, &slots, |_, _| unreachable!()));
+        }
+        // Respects inline compile flag.
+        {
+            let _compile = slots[0].inline_compile_with(|_, _| true, || true);
+            assert!(!tail.timed_out_token(token, &slots, |_, _| unreachable!()));
+        }
+        // Rejects stale/even epoch.
+        assert!(!tail.timed_out_token(pack_owner(0, 2), &slots, |_, _| unreachable!()));
+        assert!(!tail.timed_out_token(0, &slots, |_, _| unreachable!()));
+
+        // Upgrades background owner without requiring Recording::required.
+        assert!(tail.timed_out_token(token, &slots, |handle, up| handle == 10 && up));
+        assert_eq!(tail.owner.load(Acquire), token);
+        assert_eq!(tail.grants.load(Relaxed), 1);
+
+        // Exclusivity: second worker cannot take +2 while first owns it.
+        assert!(!tail.timed_out_token(other_token, &slots, |_, _| unreachable!()));
+
+        // Releases cleanly on finish and restores normal.
+        slots[0].end_recording();
+        tail.finish(&slots[0], token, |_, _| true, || slots[0].ensure_normal_with(|_, _, _| true));
+        assert_eq!(tail.owner.load(Acquire), 0);
+        assert!(slots[0].ensure_normal_with(|_, _, above| !above));
+        slots[1].end_recording();
+    }
+
+    #[test]
+    fn effective_tail_target_redirects_only_when_waiter_blocks_on_other_heap_pass_owner() {
+        let slots = [WorkerSlot::new(), WorkerSlot::new()];
+        let waiter_token = pack_owner(0, 1);
+        let owner_token = pack_owner(1, 3);
+
+        // Not waiting on heap pass -> no redirect.
+        assert_eq!(effective_tail_target(waiter_token, &slots, owner_token), None);
+
+        // Waiting on heap pass, but no owner or self-owned -> no redirect.
+        slots[0].waiting_heap_pass.store(true, Release);
+        assert_eq!(effective_tail_target(waiter_token, &slots, 0), None);
+        assert_eq!(effective_tail_target(waiter_token, &slots, waiter_token), None);
+
+        // Waiting on another worker's heap pass -> redirect to owner.
+        assert_eq!(effective_tail_target(waiter_token, &slots, owner_token), Some(owner_token));
+
+        // Unpacked invalid token or out-of-range slot -> no redirect.
+        assert_eq!(effective_tail_target(0, &slots, owner_token), None);
+        assert_eq!(effective_tail_target(pack_owner(5, 1), &slots, owner_token), None);
+    }
+
+    #[test]
+    fn submission_order_preserved_under_out_of_order_completion_with_heap_pass_wait() {
+        let make = |back: usize, done: bool| {
+            let rec = Arc::new(Recording::new(0));
+            rec.back_ptr.store(back, Release);
+            rec.done.store(done, Release);
+            rec
+        };
+        let r0 = make(0x1000, false); // waiting on heap pass
+        let r1 = make(0x2000, true);  // already finished out of order
+        let r2 = make(0x3000, true);  // already finished out of order
+        let slots = [Some(r0.clone()), Some(r1), Some(r2)];
+        let placed = Placed::apart();
+        let mut out = [std::ptr::null(); 3];
+        let mut prefix = Prefix::default();
+
+        // While slot 0 is blocked on HEAP_PASS, no later completed slot may bypass it.
+        assert!(!prefix.advance(&slots, &placed, &mut out, false));
+        assert_eq!(prefix.written, 0);
+        assert_eq!(prefix.next, 0);
+
+        // Once slot 0 completes, all three emit strictly in original slot order [0, 1, 2].
+        r0.done.store(true, Release);
+        assert!(!prefix.advance(&slots, &placed, &mut out, false));
+        assert_eq!(prefix.written, 3);
+        assert_eq!(
+            out.map(|p| p as usize),
+            [0x1000, 0x2000, 0x3000]
+        );
+    }
+
+    #[test]
+    fn tail_boost_reject_reason_distinguishes_self_other_writer_and_unboosted() {
+        let tail = TailBoost::default();
+        let slots = [WorkerSlot::new(), WorkerSlot::new()];
+        assert_eq!(tail.reject_reason(0, None, false, &slots), "no_owner");
+        assert_eq!(tail.reject_reason(pack_owner(0, 2), None, false, &slots), "even_epoch");
+        assert_eq!(tail.reject_reason(pack_owner(5, 1), None, false, &slots), "bad_slot");
+
+        // Started recording but not boosted yet.
+        let ep0 = slots[0].begin_recording();
+        let tok0 = pack_owner(0, ep0);
+        held(&slots[0].ctrl).handle = 10;
+        assert_eq!(tail.reject_reason(tok0, None, false, &slots), "not_boosted");
+
+        // Boosted, then compiling.
+        assert!(slots[0].boost_if_epoch_with(ep0, false, |_, _, _| true));
+        {
+            let _compile = slots[0].inline_compile_with(|_, _| true, || true);
+            assert_eq!(tail.reject_reason(tok0, None, false, &slots), "compiling");
+        }
+
+        // Table writer active.
+        {
+            let _writer = tail.writer();
+            assert_eq!(tail.reject_reason(tok0, None, false, &slots), "writer_active");
+        }
+
+        // Exclusivity: held_by_self vs held_by_other.
+        let (_rec1, tok1) = tail_candidate(&slots, 1);
+        assert!(tail.timed_out_token(tok0, &slots, |_, up| up));
+        assert_eq!(tail.reject_reason(tok0, None, false, &slots), "held_by_self");
+        assert_eq!(tail.reject_reason(tok1, None, false, &slots), "held_by_other");
+
+        slots[0].end_recording();
+        tail.finish(&slots[0], tok0, |_, _| true, || slots[0].ensure_normal_with(|_, _, _| true));
+        slots[1].end_recording();
     }
 
     #[test]

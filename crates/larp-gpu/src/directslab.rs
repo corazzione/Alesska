@@ -278,6 +278,7 @@ impl Drop for DirectLease {
 /// Result of a successful sub-allocation from [`alloc`].
 pub(crate) struct DirectAlloc {
     pub(crate) buffer: ID3D12Resource,
+    pub(crate) data: *mut u8,
     pub(crate) gpu: u64,
     pub(crate) base_offset: u64,
     pub(crate) alloc_len: u64,
@@ -300,7 +301,7 @@ impl Drop for ViewLeaseScope {
 
 pub(crate) fn capture_view_lease<R>(make: impl FnOnce() -> R) -> (R, Option<Arc<DirectLease>>) {
     // The first view can itself allocate the first slice.
-    if ENABLED.get() == Some(&false) {
+    if ENABLED.get() == Some(&false) && DIRECT_OBJ_ENABLED.get() == Some(&false) {
         return (make(), None);
     }
     let _scope = ViewLeaseScope(VIEW_LEASE.replace(Some(None)));
@@ -321,6 +322,29 @@ pub(crate) fn note_view_lease(lease: &Arc<DirectLease>) {
 }
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
+static DIRECT_OBJ_ENABLED: OnceLock<bool> = OnceLock::new();
+
+fn parse_object_direct_slab(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        let v = v.trim();
+        v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("no")
+    })
+}
+
+fn object_direct_slab_enabled(host: &crate::host::Host) -> bool {
+    *DIRECT_OBJ_ENABLED.get_or_init(|| {
+        let requested = parse_object_direct_slab(std::env::var("LARP_OBJECT_DIRECT_SLAB").ok().as_deref());
+        let active = requested
+            && std::env::var("LARP_ALIAS_SHARE").as_deref() != Ok("0")
+            && host.card_mapped_supported();
+        tracing::info!(
+            active,
+            requested,
+            "perf: direct slab for LARP_OBJECT_DIRECT (LARP_OBJECT_DIRECT_SLAB)"
+        );
+        active
+    })
+}
 
 fn enabled(host: &crate::host::Host) -> bool {
     *ENABLED.get_or_init(|| {
@@ -362,6 +386,17 @@ pub(crate) fn alloc(kind: PoolKind, len: u64, readback: bool) -> Option<DirectAl
         return None;
     }
     alloc_slice(host, kind, alloc_len)
+}
+
+/// Sub-allocates a slice from the uploaded direct slab for `LARP_OBJECT_DIRECT`
+/// (independent of the 14 GiB auto-enable threshold in [`enabled`]).
+pub(crate) fn alloc_for_object_direct(len: u64, readback: bool) -> Option<DirectAlloc> {
+    let alloc_len = eligible_slice(len, readback)?;
+    let host = crate::host::host()?;
+    if !object_direct_slab_enabled(host) {
+        return None;
+    }
+    alloc_slice(host, PoolKind::Uploaded, alloc_len)
 }
 
 fn eligible_slice(len: u64, readback: bool) -> Option<u64> {
@@ -425,8 +460,8 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
     // SAFETY: `offset + alloc_len <= USABLE <= SLAB_SIZE`; the slice is
     // exclusively owned by this `DirectAlloc` (either fresh from bump or
     // reclaimed only after `finished >= retired_at`).
+    let slice_ptr = unsafe { slab_data.add(offset as usize) };
     if needs_zero {
-        let slice_ptr = unsafe { slab_data.add(offset as usize) };
         // SAFETY: exclusively owned write-combined slice; flush WC buffers so
         // the GPU observes zeroes before any shader reads tail padding or
         // untouched bytes.
@@ -436,6 +471,7 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
     LIVE_BYTES.fetch_add(alloc_len, Relaxed);
     Some(DirectAlloc {
         buffer,
+        data: slice_ptr,
         gpu,
         base_offset: offset,
         alloc_len,
@@ -599,6 +635,25 @@ pub(crate) mod tests {
         assert!(!enabled_for(None, 0));
         assert!(enabled_for(Some(true), 24 << 30));
         assert!(!enabled_for(Some(false), 8 << 30));
+    }
+
+    #[test]
+    fn object_direct_slab_env_parser_defaults_on_and_disables_cleanly() {
+        assert!(parse_object_direct_slab(None));
+        assert!(parse_object_direct_slab(Some("1")));
+        assert!(parse_object_direct_slab(Some("on")));
+        assert!(!parse_object_direct_slab(Some("0")));
+        assert!(!parse_object_direct_slab(Some("off")));
+        assert!(!parse_object_direct_slab(Some("false")));
+        assert!(!parse_object_direct_slab(Some("no")));
+    }
+
+    #[test]
+    fn eligible_slice_excludes_readback_and_oversized_payloads() {
+        assert!(eligible_slice(ALIGN, false).is_some());
+        assert_eq!(eligible_slice(ALIGN, true), None);
+        assert!(eligible_slice(MAX_PAYLOAD, false).is_some());
+        assert_eq!(eligible_slice(MAX_PAYLOAD + 1, false), None);
     }
 
     #[test]

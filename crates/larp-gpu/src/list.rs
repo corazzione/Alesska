@@ -3592,7 +3592,12 @@ pub use thin::{
     update_dstorage_pressure,
 };
 pub use thin::dstorage_backlog;
-pub(crate) use thin::{Called, DetileQueued, WorkerSlot, defer_rr_evaluate, inline_compile, is_front, pack_owner, rr_early, translating, unpack_owner};
+pub(crate) use thin::{
+    Called, DetileQueued, WorkerSlot, boost_owner_token, current_thread_cycles,
+    current_worker_owner, defer_rr_evaluate, enter_heap_pass_wait, inline_compile, is_front,
+    pack_owner, rr_early, tail_boost_owner_token, tail_boost_owner_token_diag, translating,
+    unpack_owner, worker_prio_snapshot,
+};
 
 /// Configured Windows priority of the list translators, without starting them.
 pub fn translator_priority() -> i32 {
