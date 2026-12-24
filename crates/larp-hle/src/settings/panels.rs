@@ -1,4 +1,4 @@
-//! Host-only overlay settings. Launcher-visible definitions live in larp-game.
+//! Host-only overlay settings (`panel_position`, `menu_scale`, `overlay_opacity`, `menu_quit`).
 
 use super::{Setting, Target, When, layer_default};
 use larp_game::settings::{Choice, Page};
@@ -46,6 +46,16 @@ pub(super) const EXTRA: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_OVERLAY_OPACITY"),
     },
+    Setting {
+        key: "menu_quit",
+        page: Page::Picture,
+        label: "Quit button in the VODKA menu",
+        about: "Shows a Quit button at the top of the F10 menu. It asks before it closes the game. On a controller, press RB past the last tab, or LB before the first, to reach it.",
+        target: Target::PanelScale,
+        choices: &[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }],
+        when: When::Now,
+        env: Some("LARP_MENU_QUIT"),
+    },
 ];
 
 pub(super) fn apply(def: &Setting, value: Option<f64>) {
@@ -60,6 +70,7 @@ pub(super) fn apply(def: &Setting, value: Option<f64>) {
         "panel_position" => overlay::ask_panel_position(PanelPosition::from_index(value as u32)),
         "overlay_opacity" => overlay::ask_overlay_opacity(percent),
         "menu_scale" => overlay::ask_menu_scale(percent),
+        "menu_quit" => super::menu::set_quit_button(value != 0.0),
         "panel_scale" => overlay::ask_panel_scale(percent),
         _ => unreachable!("unknown panel property"),
     }
@@ -98,6 +109,10 @@ mod tests {
             }
             if def.key == "panel_position" {
                 assert_eq!(parse(def, "middle"), None);
+                continue;
+            }
+            if def.key == "menu_quit" {
+                assert_eq!(parse(def, "maybe"), None);
                 continue;
             }
             let (lo, hi) = if def.key == "menu_scale" { (75, 115) } else { (40, 100) };

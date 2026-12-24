@@ -4,7 +4,7 @@ use super::*;
 use catalog::Kind;
 use change::{Steps, default_value, effective, waits_for_start};
 use larp_game::settings::{Target as OptionTarget, When};
-use larp_overlay::{KeyHint, settings::{Control, Info, PadLook, Row, Setting, Tag}};
+use larp_overlay::{KeyHint, settings::{Control, Dialog, Info, PadLook, Row, Setting, Tag}};
 
 pub(super) fn refresh(s: &mut State, now: Instant, mut dirty: bool) {
     let playstation = crate::modules::gameinput::playstation_connected();
@@ -88,6 +88,14 @@ pub(super) fn build(s: &mut State) -> SettingsView {
         status: s.menu.status.clone().or_else(|| item.and_then(|i| status(s, i))),
         hints: hints(s.menu.rebind.is_some(), s.menu.pad_rebind.is_some(), s.menu.unconfirmed().is_some()),
         hover: s.menu.hover,
+        quit_button: super::quit_button(),
+        quit_focused: s.menu.header && !s.menu.quitting,
+        dialog: s.menu.quitting.then(|| Dialog {
+            title: tr("Quit the game?").into(),
+            text: tr("Progress since your last save is lost.").into(),
+            confirm: tr("Quit").into(),
+            cancel: tr("Cancel").into(),
+        }),
         rows,
     };
     view.scroll = view.scroll.min(view.scroll_most());
@@ -346,3 +354,4 @@ pub(super) fn status(s: &State, item: Item) -> Option<Status> {
     };
     (!text.is_empty()).then_some(Status { text, problem: false })
 }
+

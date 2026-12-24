@@ -43,6 +43,9 @@ fn page() -> SettingsView {
         status: None,
         hints: vec![],
         hover: None,
+        dialog: None,
+        quit_button: true,
+        quit_focused: false,
     }
 }
 
@@ -91,11 +94,27 @@ fn a_pad_row_shows_its_buttons_and_is_pressed_like_a_key() {
 }
 
 #[test]
+fn a_dialog_takes_the_pointer_from_the_panel_behind_it() {
+    let mut view = page();
+    view.dialog = Some(Dialog {
+        title: "Quit the game?".into(), text: "Progress since your last save is lost.".into(),
+        confirm: "Quit".into(), cancel: "Cancel".into(),
+    });
+    for rect in [CONFIRM, CANCEL] {
+        assert!(DIALOG.contains(Point::new(rect.x, rect.y)) && DIALOG.contains(Point::new(rect.right(), rect.bottom())));
+    }
+    assert!(CONFIRM.right() < CANCEL.x);
+    assert_eq!(view.target(CONFIRM.center()), Some(Target::Quit));
+    assert_eq!(view.target(CANCEL.center()), Some(Target::Cancel));
+    assert_eq!(view.target(CLOSE.center()), None);
+    assert_eq!(view.target(control(&view, 2).center()), None);
+}
+#[test]
 fn pointer_hits_controls_before_their_rows() {
     let view = page();
     let mut right = LOGO.right();
     for (i, rect) in tabs(&view) {
-        assert!(rect.x >= right && rect.right() <= CLOSE.x);
+        assert!(rect.x >= right && rect.right() <= QUIT.x);
         assert!(measure(&view.tabs[i], TAB) <= rect.inset(5.0).width);
         assert_eq!(view.target(rect.center()), Some(Target::Tab(i)));
         right = rect.right();
@@ -109,6 +128,7 @@ fn pointer_hits_controls_before_their_rows() {
     assert!(card.rect.contains(card.reset.unwrap().center()));
     for (bounds, expected) in [
         (CLOSE, Target::Close),
+        (QUIT, Target::Quit),
         (step.previous, Target::Previous(1)),
         (step.next, Target::Next(1)),
         (step.value, Target::Row(1)),

@@ -538,6 +538,8 @@ options! {
             "Choose which corner of the screen shows the performance overlay."),
         "menu_scale" => row("Settings menu size",
             "Resize the settings menu and its text. The menu stays centered.").slider(),
+        "menu_quit" => row("Quit button",
+            "Shows a Quit button at the top of this menu. It asks before it closes the game."),
         "overlay_opacity" => row("Overlay opacity",
             "Lower values show more of the game behind the performance overlay, settings and notices. Text stays solid.").slider(),
         "perf_alerts" => row("Performance alerts",

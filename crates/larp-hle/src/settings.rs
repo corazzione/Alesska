@@ -50,6 +50,7 @@ pub use menu::{
 /// layer's, for one of the layer's options).
 type Pick = Option<usize>;
 
+
 struct Opt {
     def: &'static Setting,
     /// The file's value.
@@ -470,6 +471,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "panel_position" => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
             "menu_scale" => parse_panel_scale_env(&text, 75, 115),
             "overlay_opacity" => parse_panel_scale_env(&text, 40, 100),
+            "menu_quit" => match text.trim().to_ascii_lowercase().as_str() {
+                "0" | "off" | "false" | "no" => Some(0.0),
+                "1" | "on" | "true" | "yes" => Some(1.0),
+                _ => None,
+            },
             _ => parse_panel_scale_env(&text, 75, 200),
         },
         Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(&text).map(f64::from),

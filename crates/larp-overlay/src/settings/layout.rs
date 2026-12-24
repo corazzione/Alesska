@@ -16,6 +16,19 @@ const CLOSE_WIDTH: f32 = 102.0;
 const TAB_HEIGHT: f32 = 36.0;
 pub(super) const CLOSE: Rect =
     Rect::new(SIZE.width - 16.0 - CLOSE_WIDTH, (LEAD.y - TAB_HEIGHT) / 2.0, CLOSE_WIDTH, TAB_HEIGHT);
+const QUIT_WIDTH: f32 = 64.0;
+pub(super) const QUIT: Rect = Rect::new(CLOSE.x - 6.0 - QUIT_WIDTH, CLOSE.y, QUIT_WIDTH, TAB_HEIGHT);
+const DIALOG_WIDTH: f32 = 440.0;
+const DIALOG_HEIGHT: f32 = 180.0;
+pub(super) const DIALOG: Rect = Rect::new(
+    (SIZE.width - DIALOG_WIDTH) / 2.0, (SIZE.height - DIALOG_HEIGHT) / 2.0, DIALOG_WIDTH, DIALOG_HEIGHT,
+);
+const ANSWER_WIDTH: f32 = 150.0;
+const ANSWER_HEIGHT: f32 = 40.0;
+const ANSWER_Y: f32 = DIALOG.y + DIALOG_HEIGHT - 24.0 - ANSWER_HEIGHT;
+pub(super) const CANCEL: Rect =
+    Rect::new(DIALOG.x + DIALOG_WIDTH - 24.0 - ANSWER_WIDTH, ANSWER_Y, ANSWER_WIDTH, ANSWER_HEIGHT);
+pub(super) const CONFIRM: Rect = Rect::new(CANCEL.x - 12.0 - ANSWER_WIDTH, ANSWER_Y, ANSWER_WIDTH, ANSWER_HEIGHT);
 pub(super) const TAB: TextStyle = TextStyle::new(Face::SemiBold, 16.5);
 pub(super) const TITLE: TextStyle = TextStyle::new(Face::Heading, 18.0);
 pub(super) const NOTE: TextStyle = TextStyle::new(Face::Regular, 14.0);
@@ -27,15 +40,16 @@ pub(super) fn tabs(view: &SettingsView) -> impl Iterator<Item = (usize, Rect)> +
     const GAP: f32 = 2.0;
     const SIDES: f32 = 32.0;
     let mut x = LOGO.right() + 18.0;
+    let end = if view.quit_button { QUIT.x - 6.0 } else { CLOSE.x };
     // Closer together rather than the last one cut off: every tab stays in sight.
     let names: f32 = view.tabs.iter().map(|name| measure(name, TAB)).sum();
-    let sides = ((CLOSE.x - x - names) / view.tabs.len().max(1) as f32 - GAP).min(SIDES);
+    let sides = ((end - x - names) / view.tabs.len().max(1) as f32 - GAP).min(SIDES);
     let fits = sides >= 20.0;
     view.tabs.iter().enumerate().map(move |(i, name)| {
         let width = if fits {
             measure(name, TAB) + sides
         } else {
-            let available = (CLOSE.x - x) / (view.tabs.len() - i) as f32 - GAP;
+            let available = (end - x) / (view.tabs.len() - i) as f32 - GAP;
             (measure(name, TAB) + SIDES).min(available.max(0.0))
         };
         let rect = Rect::new(x, CLOSE.y, width, CLOSE.height);
@@ -236,8 +250,15 @@ pub(super) fn highlight(rect: Rect) -> Rect {
 }
 
 pub(super) fn target(view: &SettingsView, at: Point) -> Option<Target> {
+    if view.dialog.is_some() {
+        let answers = [(CONFIRM, Target::Quit), (CANCEL, Target::Cancel)];
+        return answers.into_iter().find(|(rect, _)| rect.contains(at)).map(|(_, target)| target);
+    }
     if CLOSE.contains(at) {
         return Some(Target::Close);
+    }
+    if view.quit_button && QUIT.contains(at) {
+        return Some(Target::Quit);
     }
     if at.y < LEAD.y {
         return tabs(view).find(|(_, rect)| rect.contains(at)).map(|(i, _)| Target::Tab(i));

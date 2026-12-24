@@ -193,6 +193,25 @@ impl Canvas {
         self.draw_rect(rect, radius, 0.0, colour, colour, 255);
     }
 
+    /// Mixes what is drawn in `rect` `amount` of 255 toward `colour`,
+    /// keeping each pixel's coverage so rounded edges stay as they are.
+    pub fn shade(&mut self, rect: Rect, colour: Rgb, amount: u8) {
+        let s = self.scale;
+        let (l, r) = ((rect.x * s).floor() as i32, (rect.right() * s).ceil() as i32);
+        let (t, b) = ((rect.y * s).floor() as i32, (rect.bottom() * s).ceil() as i32);
+        let k = u16::from(amount);
+        for y in self.rows.start.max(t)..self.rows.end.min(b) {
+            let row = y as usize * self.width as usize;
+            for x in self.columns.start.max(l)..self.columns.end.min(r) {
+                let i = row + x as usize;
+                let ink = premultiply(colour, self.alpha[i]);
+                for (v, c) in self.pixels[i].iter_mut().zip(ink) {
+                    *v = ((u16::from(*v) * (255 - k) + u16::from(c) * k + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+
     /// A line `width` thick just inside the rectangle's edge.
     pub fn outline(&mut self, rect: Rect, radius: f32, width: f32, colour: Rgb) {
         if width.is_finite() && width > 0.0 {

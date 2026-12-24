@@ -479,6 +479,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // Window title-bar performance stats (`window_stats.rs`).
     "LARP_WINDOW_STATS",
     "LARP_WINDOW_STATS_METRICS",
+    // Pause menu Store -> VODKA Menu toggle (`pausevodka.rs`).
+    "LARP_NO_PAUSE_VODKA_MENU",
+    // F10 menu Quit button toggle (`settings/panels.rs`).
+    "LARP_MENU_QUIT",
     "LARP_CCD_SPLIT",
     "LARP_OCCLUSION_AVX512",
     "LARP_ANIM_LPT_PRIO",

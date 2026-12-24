@@ -382,6 +382,9 @@ fn settings(tab: usize) -> SettingsView {
             hint(&["Tab"], "Next tab"), hint(&["F10"], "Hide"),
         ],
         hover: None,
+        dialog: None,
+        quit_button: true,
+        quit_focused: false,
     }
 }
 

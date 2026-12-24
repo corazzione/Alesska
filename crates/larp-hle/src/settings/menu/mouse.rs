@@ -65,7 +65,7 @@ fn handle_at(s: &mut State, p: Pointer, at: Point, now: Instant, transform: Opti
         }
         return dirty;
     }
-    if p.wheel != 0 {
+    if p.wheel != 0 && !s.menu.quitting {
         return act(s, Action::Scroll(view.scroll + p.wheel as f32 * 100.0), now);
     }
     if !p.pressed && (!p.moved || p.down) {
@@ -78,7 +78,7 @@ fn handle_at(s: &mut State, p: Pointer, at: Point, now: Instant, transform: Opti
         Some(Target::Scrollbar(_)) => Some(Target::Scrollbar(0.0)),
         other => other,
     };
-    let mut dirty = s.menu.hover != hover;
+    let mut dirty = s.menu.hover != hover || std::mem::take(&mut s.menu.header);
     s.menu.hover = hover;
     let Some(target) = target else { return dirty };
     let row = match target {
@@ -98,6 +98,8 @@ fn handle_at(s: &mut State, p: Pointer, at: Point, now: Instant, transform: Opti
     let action = match target {
         Target::Tab(page) => Action::Tab(page),
         Target::Close => Action::Close(0),
+        Target::Quit => Action::Quit,
+        Target::Cancel => Action::Cancel,
         Target::Previous(_) => Action::Step(-1),
         Target::Next(_) => Action::Step(1),
         Target::Press(_) | Target::Switch(_) => Action::Press,

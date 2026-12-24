@@ -15,7 +15,6 @@ mod tests;
 
 /// The panel's size; it is always the same.
 pub const SIZE: Size = Size::new(1060.0, 630.0);
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsView {
     pub version: String,
@@ -35,6 +34,24 @@ pub struct SettingsView {
     pub hints: Vec<KeyHint>,
     /// What the pointer is on, to light it.
     pub hover: Option<Target>,
+    /// The header shows the Quit button (the player may turn it off).
+    pub quit_button: bool,
+    /// The header's Quit button has a pad's focus: lit like the open tab,
+    /// and the open tab is not.
+    pub quit_focused: bool,
+    /// A question over the panel; while it is up only its answers take the pointer.
+    pub dialog: Option<Dialog>,
+}
+
+/// A yes-or-no question drawn in the middle of the panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dialog {
+    pub title: String,
+    pub text: String,
+    /// The answer that goes ahead ([`Target::Quit`], Enter).
+    pub confirm: String,
+    /// The answer that takes the question back ([`Target::Cancel`], Esc).
+    pub cancel: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +123,10 @@ pub struct Status {
 pub enum Target {
     Tab(usize),
     Close,
+    /// Quit the game (after a confirmation).
+    Quit,
+    /// The dialog's answer that takes its question back.
+    Cancel,
     /// A setting's row, beside its control.
     Row(usize),
     Previous(usize),

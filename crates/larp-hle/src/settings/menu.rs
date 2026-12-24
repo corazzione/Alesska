@@ -119,6 +119,12 @@ pub(super) struct Menu {
     /// button prompts show them.
     pad_look_ps: bool,
     armed: bool,
+    /// Quit was asked for once; asking again quits.
+    quitting: bool,
+    /// The header's Quit button has the focus: the page buttons go to it
+    /// past the last tab (or before the first), so a pad can reach it.
+    header: bool,
+    /// What was held at the last poll.
     held: u32,
     back_ids: [u64; BACK_PADS],
     repeat: Option<(u32, Instant)>,
@@ -178,10 +184,70 @@ enum Action {
     Scroll(f32),
     Release,
     Close(u32),
+    Quit,
+    /// Takes the quit question back.
+    Cancel,
+    /// Focus the header's Quit button.
+    Header,
+}
+
+/// The header's Quit button is shown (`menu_quit`, `LARP_MENU_QUIT`).
+#[cfg(not(test))]
+static QUIT_BUTTON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+// Per test thread, so a test that turns it off leaves the others alone.
+#[cfg(test)]
+thread_local! {
+    static QUIT_BUTTON: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+pub(crate) fn set_quit_button(on: bool) {
+    #[cfg(not(test))]
+    QUIT_BUTTON.store(on, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    QUIT_BUTTON.with(|q| q.set(on));
+}
+
+fn quit_button() -> bool {
+    #[cfg(not(test))]
+    return QUIT_BUTTON.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    QUIT_BUTTON.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the menu quit the game.
+    static QUITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn act(s: &mut State, action: Action, now: Instant) -> bool {
+    // Anything but looking around answers "no" to quitting, and redraws.
+    let cancelled = !matches!(action, Action::Quit | Action::Select(_) | Action::Scroll(_) | Action::Release)
+        && std::mem::take(&mut s.menu.quitting);
+    // Anything but the question itself moves the focus off the header.
+    let left = !matches!(action, Action::Quit | Action::Cancel | Action::Header | Action::Scroll(_) | Action::Release)
+        && std::mem::take(&mut s.menu.header);
+    apply(s, action, now) || cancelled || left
+}
+
+fn apply(s: &mut State, action: Action, now: Instant) -> bool {
     match action {
+        // `act` took the question back already.
+        Action::Cancel => return false,
+        Action::Header => s.menu.header = true,
+        // Turned off, the button is gone and nothing asks.
+        Action::Quit if !quit_button() && !s.menu.quitting => return false,
+        Action::Quit => {
+            if !std::mem::replace(&mut s.menu.quitting, true) {
+                return true;
+            }
+            change::flush(s);
+            input::close(s, 0, now);
+            #[cfg(test)]
+            QUITS.with(|q| q.set(q.get() + 1));
+            #[cfg(not(test))]
+            crate::modules::lifecycle::end_title("Quit in the VODKA menu", Box::new(|| {}));
+        }
         Action::Close(sources) => {
             change::flush(s);
             input::close(s, sources, now);

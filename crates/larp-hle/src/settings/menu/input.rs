@@ -188,6 +188,23 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
         return false;
     }
     let mut dirty = first_person;
+    if s.menu.quitting {
+        // The question is modal: Enter or A quits, Esc or B takes it back,
+        // and only its two buttons take the pointer.
+        if pressed & CONFIRM != 0 {
+            act(s, Action::Quit, now);
+            dirty = true;
+        } else if pressed & BACK != 0 {
+            s.menu.quitting = false;
+            dirty = true;
+        } else {
+            dirty |= mouse::poll(s, pointer::take(), now);
+        }
+        if s.menu.open {
+            view::refresh(s, now, dirty);
+        }
+        return true;
+    }
     let keys = repeat(&mut s.menu, held, pressed, now);
     if let Some(action) = navigation(&s.menu, keys)
         && (s.menu.drag.is_none() || matches!(action, Action::Close(_)))
@@ -234,9 +251,24 @@ fn navigation(menu: &Menu, keys: u32) -> Option<Action> {
         return Some(Action::Close(BACK_SOURCES));
     }
     if keys & (NEXT_PAGE | PREV_PAGE) != 0 {
-        let count = Tab::ALL.len();
-        let step = if keys & PREV_PAGE != 0 { count - 1 } else { 1 };
-        return Some(Action::Tab((menu.page + step) % count));
+        // The Quit button sits past the last tab and before the first;
+        // without it the tabs wrap around.
+        let last = Tab::ALL.len() - 1;
+        let next = keys & PREV_PAGE == 0;
+        let quit = super::quit_button();
+        return Some(match (menu.header, next) {
+            (true, true) => Action::Tab(0),
+            (true, false) => Action::Tab(last),
+            (false, true) if menu.page == last => if quit { Action::Header } else { Action::Tab(0) },
+            (false, false) if menu.page == 0 => if quit { Action::Header } else { Action::Tab(last) },
+            (false, true) => Action::Tab(menu.page + 1),
+            (false, false) => Action::Tab(menu.page - 1),
+        });
+    }
+    if menu.header {
+        // Only the page buttons, A and B move off the Quit button, so a
+        // direction never changes a setting the player cannot see focused.
+        return (keys & CONFIRM != 0).then_some(Action::Quit);
     }
     if keys & (UP | DOWN) != 0 {
         let rows = &menu.items;
@@ -328,6 +360,8 @@ pub(super) fn close(s: &mut State, sources: u32, now: Instant) {
     let menu = &mut s.menu;
     menu.open = false;
     menu.armed = false;
+    menu.quitting = false;
+    menu.header = false;
     menu.drag = None;
     menu.hover = None;
     menu.shown = None;
