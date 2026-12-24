@@ -19,6 +19,7 @@ pub mod mapmark;
 pub mod modules;
 pub mod mouselook;
 pub mod native_actions;
+pub mod pausevodka;
 pub mod population;
 mod registry;
 pub mod rainrange;

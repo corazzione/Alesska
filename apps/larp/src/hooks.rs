@@ -3261,6 +3261,25 @@ extern "C" fn first_person_select() {
     )
 }
 
+/// Turn the pause menu's Store row into VODKA Menu before the title runs,
+/// unless `LARP_NO_PAUSE_VODKA_MENU` is set.
+pub fn pause_vodka_menu(blake3_hex: &str, base: usize) {
+    if larp_core::switch::on("LARP_NO_PAUSE_VODKA_MENU") {
+        tracing::info!("pause VODKA Menu: off (LARP_NO_PAUSE_VODKA_MENU)");
+        return;
+    }
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.pause_vodka.as_ref()) else {
+        tracing::info!("pause VODKA Menu: none for this build; the pause menu keeps Store");
+        return;
+    };
+    // SAFETY: the title image is hash-identified and its threads have not started.
+    match unsafe { larp_hle::pausevodka::install(base, p) } {
+        Ok(()) => {}
+        Err(e) if e.rolled_back => tracing::warn!("pause VODKA Menu: not installed: {}", e.message),
+        Err(e) => tracing::error!("pause VODKA Menu: hooks could not be rolled back: {}", e.message),
+    }
+}
+
 /// Detours the title's camera selector in the image at `base`, if it is a
 /// build we have it for: the `first_person` option (the settings file, the
 /// menu's row, F7) then switches the title's first-person view. Call

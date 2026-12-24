@@ -26,6 +26,31 @@ impl Rebind {
     }
 }
 
+#[cfg(not(test))]
+static OPEN_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// Per test thread, so a test's request is not taken by another test's poll.
+#[cfg(test)]
+thread_local! {
+    static OPEN_REQUEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Opens the menu at the next poll, as F10 would (the pause menu's VODKA
+/// row, `crate::pausevodka`).
+pub fn request_open() {
+    #[cfg(not(test))]
+    OPEN_REQUEST.store(true, std::sync::atomic::Ordering::Release);
+    #[cfg(test)]
+    OPEN_REQUEST.with(|r| r.set(true));
+}
+
+fn take_open_request() -> bool {
+    #[cfg(not(test))]
+    let requested = OPEN_REQUEST.swap(false, std::sync::atomic::Ordering::AcqRel);
+    #[cfg(test)]
+    let requested = OPEN_REQUEST.with(|r| r.replace(false));
+    requested
+}
+
 /// The menu's share of a poll of the input (without raw keyboard keys).
 pub fn input(held: u32, anything: bool) -> bool {
     input_with_keys(held, anything, &[])
@@ -107,6 +132,15 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
         pressed |= BACK;
     }
     s.menu.held = held;
+
+    if take_open_request() && !s.menu.open && pressed & TOGGLE == 0 {
+        // The Accept that asked is held already, so it is no fresh press here.
+        s.menu.open = true;
+        s.menu.swallow = None;
+        pointer::set_open(true);
+        view::refresh(s, now, true);
+        return true;
+    }
 
     // F10 always wins, even during the release wait or a simultaneous click.
     if pressed & TOGGLE != 0 {

@@ -1909,3 +1909,30 @@ frame_generator = xess
 
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn an_open_request_opens_the_menu_without_pressing_the_held_accept() {
+    let mut s = State {
+        path: std::env::temp_dir().join(format!("larp-open-request-{}.ini", std::process::id())),
+        file: super::super::file::File::parse(""),
+        writable: false,
+        opts: Vec::new(),
+        menu: Menu::default(),
+        manager: None,
+        live: false,
+        applied: false,
+    };
+    let now = Instant::now();
+    // The pause row's Accept is down when it asks.
+    assert!(!input::poll_at(&mut s, CONFIRM, true, &[], now));
+    request_open();
+    assert!(input::poll_at(&mut s, CONFIRM, true, &[], now));
+    assert!(s.menu.open);
+    assert!(input::poll_at(&mut s, CONFIRM, true, &[], now), "the menu takes the input");
+    assert!(s.menu.status.is_none(), "the held Accept did nothing");
+    // Once.
+    assert!(input::poll_at(&mut s, TOGGLE, true, &[], now));
+    assert!(!s.menu.open);
+    assert!(!input::poll_at(&mut s, 0, false, &[], now + SWALLOW_MAX));
+    assert!(!s.menu.open);
+}

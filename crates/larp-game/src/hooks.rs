@@ -1332,6 +1332,8 @@ pub struct Hooks {
     /// Send the mixer's zero-output branch through the stream manager's lock release.
     pub audio_mix_unlock: Option<Load>,
     pub first_person: Option<FirstPerson>,
+    /// The pause menu's Store row as VODKA Menu (`larp_hle::pausevodka`).
+    pub pause_vodka: Option<PauseVodka>,
     /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via larpcity/larp #3362):
     /// the jump to where the title turns the last frame's camera towards
     /// this one when the turn between them is above a rate (~330 deg/s)
@@ -2128,6 +2130,36 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    pause_vodka: Some(PauseVodka {
+        // push r15, r14, rsi / push rsi, rdi; sub rsp, 28h /
+        // push rsi, rdi, rbx; sub rsp, 30h / push r15, r14, r13.
+        attach: Function { rva: 0x57E_5AB0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+        send: Function { rva: 0x59_1110, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        route: Function { rva: 0x22B_EE30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] },
+        text_lookup: Function { rva: 0x375_80D0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        is_panel: 0x59_3240,
+        prologues: &[
+            (0x57E_5AB0, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50, 0x80, 0xB9, 0x7E, 0x01, 0, 0, 0]),
+            (0x59_1110, &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x01, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCF]),
+            (0x22B_EE30, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xCF, 0x48, 0x89, 0xD6, 0x8B, 0x49, 0x1C]),
+            (0x59_3240, &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x7C, 0x24, 0x24, 0x48, 0x89, 0xCE, 0x48, 0x89, 0xF9]),
+            (0x375_80D0, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78]),
+        ],
+        vtables: &[
+            (0x631_0470, 0x22C_C910),
+            (0x631_7300, 0x2A8_5380),
+            (0x631_7340, 0x2A8_53D0),
+            (0x631_8160, 0x2A5_06A0),
+            (0x61A_2C90, 0x22B_8540),
+            (0x61A_38E0, 0x22B_9440),
+        ],
+        row_vtable: 0x631_0470,
+        text_vtables: [0x61A_2C90, 0x61A_38E0],
+        focus_gained: 0x631_7300,
+        focus_lost: 0x631_7340,
+        accept: 0x631_8160,
+        screen_manager: 0x999_ABD8,
+    }),
     // ja +326h becomes nops (fast mouse turns keep full motion vectors).
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
     weather: Some(Weather {
@@ -2318,6 +2350,35 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+}
+
+/// The pause menu's widgets, input and text, for its Store row as VODKA Menu
+/// (`larp_hle::pausevodka`). Offsets from letilav0/VISE `core/src/game_ui.cpp`
+/// (MIT), checked against this image.
+#[derive(Debug, Clone, Copy)]
+pub struct PauseVodka {
+    /// `(node, root, first)`: attaches a built widget tree.
+    pub attach: Function,
+    /// `(widget, message)`: delivers a UI message (focus gained / lost).
+    pub send: Function,
+    /// `(router, event) -> handled`: routes an input event to bindings.
+    pub route: Function,
+    /// `(table out, hash, exact, table found out) -> entry`: the text table.
+    pub text_lookup: Function,
+    /// `(widget) -> non-null` for widgets with a child array.
+    pub is_panel: usize,
+    /// Each function's first bytes, compared before anything is written.
+    pub prologues: &'static [(usize, &'static [u8])],
+    /// `(at, value)`: the image's qword at `at` holds image + `value`.
+    pub vtables: &'static [(usize, usize)],
+    pub row_vtable: usize,
+    pub text_vtables: [usize; 2],
+    pub focus_gained: usize,
+    pub focus_lost: usize,
+    /// The A / Enter input event's vtable.
+    pub accept: usize,
+    /// Holds a pointer to the HUD screen manager (the pause screen's state).
+    pub screen_manager: usize,
 }
 
 /// Dynamic weather progression and seasonal schedule fixes (`apps/larp`

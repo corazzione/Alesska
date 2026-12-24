@@ -411,6 +411,7 @@ pub fn run(
         larp_gpu::rrraw::decline();
     }
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::pause_vodka_menu(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     // SAFETY: this image is mapped for the original hash, before any title thread starts.
     unsafe { crate::batch_contexts::install(&hash, image.base()) };

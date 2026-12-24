@@ -110,6 +110,7 @@ mod outputrate;
 pub mod overlay;
 mod perf_flags;
 pub mod pipeline;
+pub mod seh;
 mod primitive;
 pub mod query;
 pub mod queue;
