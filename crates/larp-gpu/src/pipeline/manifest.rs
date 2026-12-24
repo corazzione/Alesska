@@ -476,6 +476,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RECOMP",
     // Pipeline claim scheduling only (`pipeline/make.rs`), no shader or key changes.
     "LARP_PIPELINE_CLAIM_DIRECT",
+    // Window title-bar performance stats (`window_stats.rs`).
+    "LARP_WINDOW_STATS",
+    "LARP_WINDOW_STATS_METRICS",
     "LARP_CCD_SPLIT",
     "LARP_OCCLUSION_AVX512",
     "LARP_ANIM_LPT_PRIO",
