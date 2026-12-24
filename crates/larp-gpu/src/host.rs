@@ -20289,10 +20289,16 @@ impl HostList {
         }
     }
 
-    /// For `crate::copyback`: the readback objects' ranges the list
-    /// declared written since its reset ([`HostList::note_readback`]).
-    pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
-        self.deferred().readbacks.clone()
+    /// For `crate::copyback`: calls `each` for each readback object's ranges
+    /// the list declared written since its reset ([`HostList::note_readback`]).
+    pub(crate) fn for_each_readback_writes(&self, mut each: impl FnMut(&crate::copyback::readbacks::Writes)) {
+        let deferred = self.deferred();
+        if deferred.readbacks.is_empty() {
+            return;
+        }
+        for writes in &deferred.readbacks {
+            each(writes);
+        }
     }
 
     /// For `crate::copyback`: copies of readback objects recorded behind

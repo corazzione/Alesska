@@ -1080,8 +1080,19 @@ fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
             super::created::note_quad(&base.key);
         }
     }
-    start(p, REQUESTED);
-    wait_until_ready(p, frame);
+    let will_wait = p.culls()
+        || (!p.slow.load(Ordering::Relaxed)
+            && waits_for_all()
+            && !(p.base.is_some() && !p.lasting() && !quad_variant_waits())
+            && (!p.is_async_geometry() || wait_all_graphics()));
+    if will_wait && claim_direct_enabled() {
+        // Claim directly on this thread before queueing so a BELOW_NORMAL/EcoQoS
+        // pipeline worker cannot steal the build ahead of `wait_for`.
+        wait_for(p, frame);
+    } else {
+        start(p, REQUESTED);
+        wait_until_ready(p, frame);
+    }
     let result = p.made.get();
     #[cfg(feature = "replay")]
     if result.is_none() && crate::capture::folder().is_some() {
@@ -1121,6 +1132,21 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
             wait_lasting(p, frame);
         }
     }
+}
+
+fn parse_claim_direct(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether waiting callers claim `NOT_QUEUED` pipelines directly instead of
+/// pushing them onto the background worker queue first (`LARP_PIPELINE_CLAIM_DIRECT`,
+/// default on; `0`/`off`/`false`/`no` restores queue-first behaviour).
+fn claim_direct_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_claim_direct(std::env::var("LARP_PIPELINE_CLAIM_DIRECT").ok().as_deref()))
 }
 
 /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world

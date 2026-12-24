@@ -474,6 +474,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WINDOW_MEMORY",
     // Pure-CPU title recompilation & runtime patch switches: no shader or pipeline changes.
     "LARP_RECOMP",
+    // Pipeline claim scheduling only (`pipeline/make.rs`), no shader or key changes.
+    "LARP_PIPELINE_CLAIM_DIRECT",
     "LARP_CCD_SPLIT",
     "LARP_OCCLUSION_AVX512",
     "LARP_ANIM_LPT_PRIO",

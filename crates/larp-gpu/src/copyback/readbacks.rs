@@ -460,8 +460,8 @@ pub(crate) struct Back {
 }
 
 /// The ranges of readback objects the lists of `runs` declared written
-/// (`HostList::readback_writes`), joined per object generation, with one
-/// read-back buffer per object; with the check,
+/// (`HostList::for_each_readback_writes`), joined per object generation, with
+/// one read-back buffer per object; with the check,
 /// the compares asked for at reads of objects this submission does not
 /// write.
 pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> {
@@ -470,21 +470,23 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     }
     let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>)> = Vec::new();
     for run in runs {
-        for Writes { shadow, mut ranges } in run.readback_writes() {
-            let Some(rb) = shadow.readback().cloned() else { continue };
-            ranges.retain_mut(|(from, to)| {
-                *from = from.saturating_sub(rb.start);
-                *to = to.saturating_sub(rb.start).min(rb.len);
-                *from < *to
-            });
-            if ranges.is_empty() {
-                continue;
-            }
+        run.for_each_readback_writes(|writes_in| {
+            let Some(rb) = writes_in.shadow.readback().cloned() else { return };
+            let adjust = |&(from, to): &(usize, usize)| {
+                let from = from.saturating_sub(rb.start);
+                let to = to.saturating_sub(rb.start).min(rb.len);
+                (from < to).then_some((from, to))
+            };
             match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
-                Some((_, _, merged)) => merged.extend(ranges),
-                None => writes.push((rb, shadow, ranges)),
+                Some((_, _, merged)) => merged.extend(writes_in.ranges.iter().filter_map(adjust)),
+                None => {
+                    let ranges: Vec<_> = writes_in.ranges.iter().filter_map(adjust).collect();
+                    if !ranges.is_empty() {
+                        writes.push((rb, writes_in.shadow.clone(), ranges));
+                    }
+                }
             }
-        }
+        });
     }
     if !writes.is_empty() {
         add(WRITER_SUBMISSIONS, 1);
