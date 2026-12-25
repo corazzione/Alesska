@@ -3556,6 +3556,12 @@ const LIGHT_4WAY_TARGET_CHECKS: [ByteCheck; 5] = [
 
 const SITE_P11_58: CallSitePatch = CallSitePatch { name: "p11_at_58", rva: 0x0125_8B62, expected: [0xE8, 0xE9, 0x0E, 0x11, 0xFF] };
 const SITE_P11_6D: CallSitePatch = CallSitePatch { name: "p11_at_6d", rva: 0x0125_90BA, expected: [0xE8, 0x91, 0x09, 0x11, 0xFF] };
+const SITE_P11_PROF_6B: CallSitePatch =
+    CallSitePatch { name: "p11_prof_6b", rva: 0x0125_8ED8, expected: [0xE8, 0x73, 0x0B, 0x11, 0xFF] };
+const SITE_P11_PROF_6C: CallSitePatch =
+    CallSitePatch { name: "p11_prof_6c", rva: 0x0125_9004, expected: [0xE8, 0x47, 0x0A, 0x11, 0xFF] };
+const SITE_P78_PROF_GATHER: CallSitePatch =
+    CallSitePatch { name: "p78_prof_gather", rva: 0x016E_FAB6, expected: [0xE8, 0x15, 0x25, 0xB7, 0x01] };
 const P11_CLEANUP: usize = 0x0125_9370;
 const P11_TARGET_CHECKS: [ByteCheck; 7] = [
     // Part B's scene colour UAV request (`p11_track_scene_uav`): the UAV
@@ -5202,6 +5208,42 @@ static P11_SYNC: (Mutex<(u64, bool)>, Condvar) = (Mutex::new((0, true)), Condvar
 static P11_PROF_FRAMES: AtomicU64 = AtomicU64::new(0);
 static P11_PROF_A_US: AtomicU64 = AtomicU64::new(0);
 static P11_PROF_B_US: AtomicU64 = AtomicU64::new(0);
+static P11_PROF_58_6B_US: AtomicU64 = AtomicU64::new(0);
+static P11_PROF_6B_6C_US: AtomicU64 = AtomicU64::new(0);
+static P11_PROF_6C_6D_US: AtomicU64 = AtomicU64::new(0);
+static P78_PROF_GATHER_US: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static TLS_P11_T6B_US: Cell<u64> = const { Cell::new(0) };
+    static TLS_P11_T6C_US: Cell<u64> = const { Cell::new(0) };
+}
+
+extern "win64" fn p11_prof_at_6b(a: usize, b: usize, c: usize, d: usize) -> usize {
+    if TLS_P11_ROLE.with(Cell::get) == 1 {
+        TLS_P11_T6B_US.with(|cell| cell.set(light_prof_now_us()));
+    }
+    let f: extern "win64" fn(usize, usize, usize, usize) -> usize =
+        unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + 0x0036_9A50) };
+    f(a, b, c, d)
+}
+
+extern "win64" fn p11_prof_at_6c(a: usize, b: usize, c: usize, d: usize) -> usize {
+    if TLS_P11_ROLE.with(Cell::get) == 1 {
+        TLS_P11_T6C_US.with(|cell| cell.set(light_prof_now_us()));
+    }
+    let f: extern "win64" fn(usize, usize, usize, usize) -> usize =
+        unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + 0x0036_9A50) };
+    f(a, b, c, d)
+}
+
+extern "win64" fn p78_prof_gather(a: usize, b: usize, c: usize, d: usize) -> usize {
+    let t0 = light_prof_now_us();
+    let f: extern "win64" fn(usize, usize, usize, usize) -> usize =
+        unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + 0x0326_1FD0) };
+    let res = f(a, b, c, d);
+    let dt = light_prof_now_us().saturating_sub(t0);
+    P78_PROF_GATHER_US.fetch_add(dt, Ordering::Relaxed);
+    res
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum P78Wait {
     Ready,
@@ -7646,6 +7688,9 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         TLS_C_BLOCKED_US.with(|wait| wait.set(0));
     } else if p78_kind == 2 {
         TLS_P78_B_BLOCKED_US.with(|wait| wait.set(0));
+    } else if p11_kind == 1 {
+        TLS_P11_T6B_US.with(|c| c.set(0));
+        TLS_P11_T6C_US.with(|c| c.set(0));
     }
 
     // SAFETY: `base + 0x43c4370` is `subrender_exec_task`.
@@ -7735,12 +7780,25 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
             if p11_kind == 2 {
                 P11_PROF_B_US.fetch_add(dt, Ordering::Relaxed);
             } else {
+                let t6b = TLS_P11_T6B_US.with(Cell::get);
+                let t6c = TLS_P11_T6C_US.with(Cell::get);
+                let t_end = t0.saturating_add(dt);
+                if t6b >= t0 && t6c >= t6b && t_end >= t6c {
+                    P11_PROF_58_6B_US.fetch_add(t6b - t0, Ordering::Relaxed);
+                    P11_PROF_6B_6C_US.fetch_add(t6c - t6b, Ordering::Relaxed);
+                    P11_PROF_6C_6D_US.fetch_add(t_end - t6c, Ordering::Relaxed);
+                }
                 P11_PROF_A_US.fetch_add(dt, Ordering::Relaxed);
                 let fr = P11_PROF_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
                 if fr % 120 == 0 {
                     let a_ms = P11_PROF_A_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
                     let b_ms = P11_PROF_B_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-                    tracing::info!("P11_SPLIT_PROF (120fr): p11A={a_ms:.2}ms p11B={b_ms:.2}ms");
+                    let m1 = P11_PROF_58_6B_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let m2 = P11_PROF_6B_6C_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let m3 = P11_PROF_6C_6D_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    tracing::info!(
+                        "P11_SPLIT_PROF (120fr): p11A={a_ms:.2}ms(58_6b={m1:.2}ms 6b_6c={m2:.2}ms 6c_6d={m3:.2}ms) p11B={b_ms:.2}ms"
+                    );
                 }
             }
         }
@@ -7766,11 +7824,12 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
                     let a_ms = P78_PROF_A_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
                     let b_ms = P78_PROF_B_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
                     let s1_ms = P78_PROF_S1_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let g_ms = P78_PROF_GATHER_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
                     let s2_ms = P78_PROF_S2_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
                     let s3a_ms = P78_PROF_S3A_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
                     let wb_ms = P78_PROF_B_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
                     tracing::info!(
-                        "P78_SPLIT_PROF (120fr): p78A={a_ms:.2}ms(s1={s1_ms:.2}ms s2={s2_ms:.2}ms s3a={s3a_ms:.2}ms) p78B={b_ms:.2}ms(wait={wb_ms:.2}ms)"
+                        "P78_SPLIT_PROF (120fr): p78A={a_ms:.2}ms(s1={s1_ms:.2}ms gather={g_ms:.2}ms s2={s2_ms:.2}ms s3a={s3a_ms:.2}ms) p78B={b_ms:.2}ms(wait={wb_ms:.2}ms)"
                     );
                 }
             }
@@ -8030,6 +8089,17 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                 Ok(()) => {
                     P11_SPLIT_INSTALLED.store(true, Ordering::Release);
                     tracing::info!("phase=11 split: installed (Part A=0x58..0x6c, Part B=0x6d..0x6f)");
+                    if lighting_prof_enabled() {
+                        if let Err(e) = install_sites(
+                            base,
+                            &[
+                                (SITE_P11_PROF_6B, call(p11_prof_at_6b as *const () as usize)),
+                                (SITE_P11_PROF_6C, call(p11_prof_at_6c as *const () as usize)),
+                            ],
+                        ) {
+                            tracing::warn!("phase=11 prof markers not placed: {e}");
+                        }
+                    }
                 }
                 Err(e) => tracing::warn!("phase=11 split: not placed, falling back to unsplit: {e}"),
             }
@@ -8092,6 +8162,14 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                     tracing::info!(
                         "phase=78 split: installed (Part A=Stage1+2+3A, Part B=Stage3B-skin||Stage2 + Stage3B-BVH||Stage3A + Stage4)"
                     );
+                    if lighting_prof_enabled() {
+                        if let Err(e) = install_sites(
+                            base,
+                            &[(SITE_P78_PROF_GATHER, call(p78_prof_gather as *const () as usize))],
+                        ) {
+                            tracing::warn!("phase=78 prof gather hook not placed: {e}");
+                        }
+                    }
                 }
                 Err(e) => tracing::warn!("phase=78 split: not placed, falling back to unsplit: {e}"),
             }
