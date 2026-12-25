@@ -5228,6 +5228,177 @@ static P11_PROF_58_6B_US: AtomicU64 = AtomicU64::new(0);
 static P11_PROF_6B_6C_US: AtomicU64 = AtomicU64::new(0);
 static P11_PROF_6C_6D_US: AtomicU64 = AtomicU64::new(0);
 static P78_PROF_GATHER_US: AtomicU64 = AtomicU64::new(0);
+static P78_GATHER_CALLS: AtomicU64 = AtomicU64::new(0);
+static P78_GATHER_ACTIVE_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static P78_RIP_DONE: AtomicBool = AtomicBool::new(false);
+static P78_RIP_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn p78_rip_prof_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| default_off(std::env::var("LARP_P78_RIP_PROF").ok().as_deref()))
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn current_thread_dup_handle() -> usize {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME,
+    };
+    thread_local! {
+        static HANDLE: Cell<usize> = const { Cell::new(0) };
+    }
+    HANDLE.with(|cell| {
+        let cur = cell.get();
+        if cur != 0 {
+            return cur;
+        }
+        let mut dup = std::ptr::null_mut();
+        // SAFETY: duplicates the current worker thread handle for read-only RIP sampling;
+        // intentionally retained for the process lifetime (<= 8 workers) so the sampler
+        // never observes a closed handle without locking around SuspendThread.
+        let ok = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                GetCurrentThread(),
+                GetCurrentProcess(),
+                &mut dup,
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if ok != 0 && !dup.is_null() {
+            let h = dup as usize;
+            cell.set(h);
+            h
+        } else {
+            0
+        }
+    })
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn spawn_p78_rip_sampler() {
+    if P78_RIP_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("larp-p78-rip".to_string()).spawn(|| {
+        use std::collections::HashMap;
+        use std::ffi::c_void;
+        use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
+
+        #[repr(C, align(16))]
+        struct RawContext([u8; 1232]);
+
+        unsafe extern "system" {
+            fn GetThreadContext(thread: *mut c_void, context: *mut RawContext) -> i32;
+            fn GetModuleHandleExW(flags: u32, module_name: *const u16, phmodule: *mut *mut c_void) -> i32;
+            fn GetModuleFileNameW(hmodule: *mut c_void, filename: *mut u16, size: u32) -> u32;
+        }
+
+        const CONTEXT_CONTROL_AMD64: u32 = 0x0010_0001;
+        const GET_MODULE_FROM_ADDR: u32 = 0x0000_0006; // FROM_ADDRESS | UNCHANGED_REFCOUNT
+        const TARGET_SAMPLES: usize = 600;
+
+        let mut rips = Vec::with_capacity(TARGET_SAMPLES);
+        let mut misses = 0u64;
+        while rips.len() < TARGET_SAMPLES && misses < 60_000 {
+            let h = P78_GATHER_ACTIVE_HANDLE.load(Ordering::Acquire);
+            if h == 0 {
+                misses += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            misses = 0;
+            // SAFETY: handle is a retained duplicate of an active subrender worker thread
+            // currently inside `0x3261fd0` (never the sampler thread itself).
+            unsafe {
+                let ptr = h as *mut c_void;
+                if SuspendThread(ptr) != u32::MAX {
+                    let mut ctx = RawContext([0u8; 1232]);
+                    ctx.0[0x30..0x34].copy_from_slice(&CONTEXT_CONTROL_AMD64.to_le_bytes());
+                    let ok = GetThreadContext(ptr, &mut ctx);
+                    let _ = ResumeThread(ptr);
+                    if ok != 0 {
+                        let rip = usize::from_le_bytes(ctx.0[0xF8..0x100].try_into().unwrap());
+                        if rip != 0 {
+                            rips.push(rip);
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        P78_RIP_DONE.store(true, Ordering::Release);
+        P78_GATHER_ACTIVE_HANDLE.store(0, Ordering::Release);
+        if rips.is_empty() {
+            tracing::warn!("P78_GATHER_RIP_PROF: collected 0 samples");
+            return;
+        }
+        let mut mod_counts: HashMap<String, usize> = HashMap::new();
+        let mut buckets64: HashMap<(String, usize), usize> = HashMap::new();
+        let mut exact16: HashMap<(String, usize), usize> = HashMap::new();
+        let title_base = LPT_BASE.load(Ordering::Relaxed);
+        for rip in &rips {
+            let mut hmod = std::ptr::null_mut();
+            let (mname, off) = unsafe {
+                if GetModuleHandleExW(GET_MODULE_FROM_ADDR, (*rip) as *const u16, &mut hmod) != 0
+                    && !hmod.is_null()
+                {
+                    let mut wbuf = [0u16; 260];
+                    let n = GetModuleFileNameW(hmod, wbuf.as_mut_ptr(), wbuf.len() as u32) as usize;
+                    let full = String::from_utf16_lossy(&wbuf[..n.min(wbuf.len())]);
+                    let base_name = full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string();
+                    (base_name, rip - (hmod as usize))
+                } else if title_base != 0 && *rip >= title_base && (*rip - title_base) < 0x1000_0000 {
+                    ("title".to_string(), *rip - title_base)
+                } else {
+                    ("unknown".to_string(), *rip)
+                }
+            };
+            *mod_counts.entry(mname.clone()).or_insert(0) += 1;
+            *buckets64.entry((mname.clone(), off & !0x3f)).or_insert(0) += 1;
+            *exact16.entry((mname, off & !0x0f)).or_insert(0) += 1;
+        }
+        let total = rips.len() as f64;
+        let mut mods: Vec<(String, usize)> = mod_counts.into_iter().collect();
+        mods.sort_by(|a, b| b.1.cmp(&a.1));
+        let mod_str = mods
+            .into_iter()
+            .take(6)
+            .map(|(m, c)| format!("{m}={:.1}%", c as f64 * 100.0 / total))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut top64: Vec<((String, usize), usize)> = buckets64.into_iter().collect();
+        top64.sort_by(|a, b| b.1.cmp(&a.1));
+        let top64_str = top64
+            .into_iter()
+            .take(25)
+            .map(|((m, off), c)| format!("{m}+{off:#x}({c})"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut top16: Vec<((String, usize), usize)> = exact16.into_iter().collect();
+        top16.sort_by(|a, b| b.1.cmp(&a.1));
+        let top16_str = top16
+            .into_iter()
+            .take(15)
+            .map(|((m, off), c)| format!("{m}+{off:#x}({c})"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        tracing::info!(
+            "P78_GATHER_RIP_PROF ({} samples): mods=[{mod_str}] top64=[{top64_str}] top16=[{top16_str}]",
+            rips.len()
+        );
+    });
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+fn current_thread_dup_handle() -> usize {
+    0
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+fn spawn_p78_rip_sampler() {}
 thread_local! {
     static TLS_P11_T6B_US: Cell<u64> = const { Cell::new(0) };
     static TLS_P11_T6C_US: Cell<u64> = const { Cell::new(0) };
@@ -5252,12 +5423,27 @@ extern "win64" fn p11_prof_at_6c(a: usize, b: usize, c: usize, d: usize) -> usiz
 }
 
 extern "win64" fn p78_prof_gather(a: usize, b: usize, c: usize, d: usize) -> usize {
-    let t0 = light_prof_now_us();
+    let want_rip = p78_rip_prof_enabled() && !P78_RIP_DONE.load(Ordering::Relaxed);
+    let armed_handle = if want_rip && P78_GATHER_CALLS.fetch_add(1, Ordering::Relaxed) >= 400 {
+        let h = current_thread_dup_handle();
+        if h != 0 {
+            P78_GATHER_ACTIVE_HANDLE.store(h, Ordering::Release);
+        }
+        h
+    } else {
+        0
+    };
+    let t0 = if lighting_prof_enabled() { light_prof_now_us() } else { 0 };
     let f: extern "win64" fn(usize, usize, usize, usize) -> usize =
         unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + 0x0326_1FD0) };
     let res = f(a, b, c, d);
-    let dt = light_prof_now_us().saturating_sub(t0);
-    P78_PROF_GATHER_US.fetch_add(dt, Ordering::Relaxed);
+    if armed_handle != 0 {
+        P78_GATHER_ACTIVE_HANDLE.store(0, Ordering::Release);
+    }
+    if t0 != 0 {
+        let dt = light_prof_now_us().saturating_sub(t0);
+        P78_PROF_GATHER_US.fetch_add(dt, Ordering::Relaxed);
+    }
     res
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8216,12 +8402,15 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                     tracing::info!(
                         "phase=78 split: installed (Part A=Stage1+2+3A, Part B=Stage3B-skin||Stage2 + Stage3B-BVH||Stage3A + Stage4)"
                     );
-                    if lighting_prof_enabled() {
+                    if lighting_prof_enabled() || p78_rip_prof_enabled() {
                         if let Err(e) = install_sites(
                             base,
                             &[(SITE_P78_PROF_GATHER, call(p78_prof_gather as *const () as usize))],
                         ) {
                             tracing::warn!("phase=78 prof gather hook not placed: {e}");
+                        } else if p78_rip_prof_enabled() {
+                            spawn_p78_rip_sampler();
+                            tracing::info!("phase=78 RIP sampler armed for 0x3261fd0 (LARP_P78_RIP_PROF=1)");
                         }
                     }
                 }
