@@ -1521,6 +1521,7 @@ enum PriorityMode {
 }
 
 impl PriorityMode {
+    #[cfg(test)]
     fn parse(asked: Option<&str>) -> Self {
         Self::parse_for(asked, false)
     }
