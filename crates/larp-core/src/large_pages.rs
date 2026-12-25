@@ -72,11 +72,8 @@ pub enum LargePageMode {
 pub fn parse_mode(env_val: Option<&OsStr>, opt_enabled: bool) -> LargePageMode {
     let has_non_empty = env_val.is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     if !has_non_empty {
-        return if opt_enabled {
-            LargePageMode::Auto
-        } else {
-            LargePageMode::Off
-        };
+        let _ = opt_enabled;
+        return LargePageMode::Auto;
     }
     match crate::switch::word_in(ENV, env_val, &WORDS) {
         Some("auto") => LargePageMode::Auto,
@@ -910,7 +907,7 @@ mod tests {
 
     #[test]
     fn mode_parser_handles_off_auto_on_opt_and_unknown_words() {
-        assert_eq!(parse_mode(None, false), LargePageMode::Off);
+        assert_eq!(parse_mode(None, false), LargePageMode::Auto);
         assert_eq!(parse_mode(None, true), LargePageMode::Auto);
         assert_eq!(parse_mode(Some(OsStr::new("   ")), true), LargePageMode::Auto);
         for off in ["0", "off", "OFF", "false", "No", " 0\r"] {

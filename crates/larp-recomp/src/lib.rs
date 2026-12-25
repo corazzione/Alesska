@@ -76,7 +76,7 @@ impl Default for Config {
         Self {
             sync: false,
             lookup: false,
-            alloc: false,
+            alloc: true,
             lod: false,
             spatial: false,
             core_rt: false,
@@ -125,6 +125,7 @@ impl Config {
                 if !saw_token {
                     saw_token = true;
                     cfg.occlusion = false;
+                    cfg.alloc = false;
                 }
                 match part.to_ascii_lowercase().as_str() {
                     "1" | "on" | "all" | "true" => {
@@ -141,6 +142,7 @@ impl Config {
                     "0" | "off" | "false" | "none" => {
                         cfg = Self {
                             occlusion: false,
+                            alloc: false,
                             ..Self::default()
                         };
                     }
@@ -571,9 +573,9 @@ mod tests {
     fn config_defaults_off() {
         let def = Config::parse(None, None, None, None, None, None, None, None, None);
         assert_eq!(def, Config::default());
-        assert!(def.occlusion);
+        assert!(def.occlusion && def.alloc);
         assert!(def.any());
-        assert!(!def.sync && !def.lookup && !def.alloc && !def.lod && !def.spatial && !def.core_rt && !def.jobs && !def.stream_gc);
+        assert!(!def.sync && !def.lookup && !def.lod && !def.spatial && !def.core_rt && !def.jobs && !def.stream_gc);
         let off = Config::parse(Some("0"), None, None, None, None, None, None, None, None);
         assert!(!off.any());
     }

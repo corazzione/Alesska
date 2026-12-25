@@ -559,9 +559,17 @@ impl AudioCores {
         }
     }
 
+    fn resolve(value: Option<&str>, ccd_split: bool) -> Self {
+        if value.is_none() && ccd_split {
+            Self::Layer
+        } else {
+            Self::parse(value)
+        }
+    }
+
     fn get() -> Self {
         static POLICY: OnceLock<AudioCores> = OnceLock::new();
-        *POLICY.get_or_init(|| Self::parse(std::env::var("LARP_AUDIO_CORES").ok().as_deref()))
+        *POLICY.get_or_init(|| Self::resolve(std::env::var("LARP_AUDIO_CORES").ok().as_deref(), ccd_split_active()))
     }
 
     fn mask(self, selected: Placement) -> Option<usize> {
@@ -1298,6 +1306,9 @@ pub(crate) mod tests {
         assert_eq!(AudioCores::parse(Some(" primary ")), AudioCores::Primary);
         assert_eq!(AudioCores::parse(Some(" layer ")), AudioCores::Layer);
         assert_eq!(AudioCores::parse(Some("all")), AudioCores::All);
+        assert_eq!(AudioCores::resolve(None, true), AudioCores::Layer);
+        assert_eq!(AudioCores::resolve(None, false), AudioCores::Fast);
+        assert_eq!(AudioCores::resolve(Some("fast"), true), AudioCores::Fast);
     }
 
     #[test]

@@ -1179,7 +1179,7 @@ fn streaming_boost_cap() -> bool {
 fn adaptive_shed() -> Option<&'static AdaptiveShed> {
     static SHED: OnceLock<Option<AdaptiveShed>> = OnceLock::new();
     SHED.get_or_init(|| {
-        let enabled = opt_in_flag(std::env::var("LARP_THIN_ADAPTIVE_SHED").ok().as_deref());
+        let enabled = default_on_flag(std::env::var("LARP_THIN_ADAPTIVE_SHED").ok().as_deref());
         (enabled && early_priority()).then(AdaptiveShed::default)
     }).as_ref()
 }
@@ -3470,7 +3470,7 @@ fn start() {
             "LARP_THIN_BACKGROUND_MAX needs the early priority (LARP_THIN_EARLY_PRIORITY): no cap for this run"
         );
     }
-    if !early_priority() && opt_in_flag(std::env::var("LARP_THIN_ADAPTIVE_SHED").ok().as_deref()) {
+    if !early_priority() && default_on_flag(std::env::var("LARP_THIN_ADAPTIVE_SHED").ok().as_deref()) {
         tracing::warn!("LARP_THIN_ADAPTIVE_SHED needs LARP_THIN_EARLY_PRIORITY: disabled for this run");
     }
     for i in 0..n {
@@ -7839,7 +7839,7 @@ mod reserve_tests {
         let asked = std::env::var("LARP_THIN_BACKGROUND_MAX").ok();
         assert_eq!(background_max(), background_max_from(asked.as_deref(), early_priority()));
         let ours = Reserve::ours();
-        let adaptive = early_priority() && opt_in_flag(std::env::var("LARP_THIN_ADAPTIVE_SHED").ok().as_deref());
+        let adaptive = early_priority() && default_on_flag(std::env::var("LARP_THIN_ADAPTIVE_SHED").ok().as_deref());
         assert_eq!(ours.adaptive.is_some(), adaptive);
         assert_eq!((ours.max, ours.on()), (background_max(), background_max() != 0 || adaptive));
         assert!(std::ptr::eq(ours.active, &ACTIVE_WORKERS) && std::ptr::eq(ours.live, &LIVE_WORKERS));
