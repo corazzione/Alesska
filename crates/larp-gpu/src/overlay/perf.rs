@@ -294,16 +294,28 @@ fn snapshot_process_threads() -> Vec<(u32, u64)> {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn thread_label(tid: u32) -> (String, i32) {
+fn thread_label(tid: u32) -> (String, i32, usize) {
+    use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
     use windows_sys::Win32::System::Threading::{
         GetThreadDescription, GetThreadPriority, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
     };
-    // SAFETY: plain query handle for thread description and priority; always closed.
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtQueryInformationThread(
+            thread: *mut c_void,
+            info_class: u32,
+            info: *mut c_void,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
+    }
+    const THREAD_QUERY_SET_WIN32_START_ADDRESS: u32 = 9;
+    // SAFETY: plain query handle for thread description, priority, and Win32 start address; always closed.
     unsafe {
         let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
         if h.is_null() {
-            return (String::new(), 0);
+            return (String::new(), 0, 0);
         }
         let prio = GetThreadPriority(h);
         let mut raw: *mut u16 = std::ptr::null_mut();
@@ -318,8 +330,19 @@ fn thread_label(tid: u32) -> (String, i32) {
         } else {
             String::new()
         };
+        let mut start_addr = 0usize;
+        if NtQueryInformationThread(
+            h.cast(),
+            THREAD_QUERY_SET_WIN32_START_ADDRESS,
+            std::ptr::from_mut(&mut start_addr).cast(),
+            size_of::<usize>() as u32,
+            std::ptr::null_mut(),
+        ) < 0
+        {
+            start_addr = 0;
+        }
         CloseHandle(h);
-        (name, prio)
+        (name, prio, start_addr)
     }
 }
 
@@ -362,9 +385,13 @@ pub(crate) fn thread_prof_line() {
             if i > 0 {
                 out.push_str(" | ");
             }
-            let (name, prio) = thread_label(tid);
+            let (name, prio, start) = thread_label(tid);
             use std::fmt::Write;
-            let _ = write!(out, "#{} tid={} prio={} name={:?} pct={:.1}%", i + 1, tid, prio, name, pct);
+            if name.is_empty() {
+                let _ = write!(out, "#{} tid={} prio={} start={:#x} pct={:.1}%", i + 1, tid, prio, start, pct);
+            } else {
+                let _ = write!(out, "#{} tid={} prio={} name={:?} pct={:.1}%", i + 1, tid, prio, name, pct);
+            }
         }
         tracing::info!("thread_prof ({:.1}s): {}", now.duration_since(prev_at).as_secs_f64(), out);
     }

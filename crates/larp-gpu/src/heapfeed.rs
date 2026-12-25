@@ -2205,6 +2205,52 @@ fn put_outside<W, M>(
 /// the writers' epoch or under the shard's lock. A writer that still finds them
 /// as they were is ahead of the cut or the take of every submission made
 /// since they moved, so its bytes land before what the card writes there.
+fn parse_direct_par_kb(raw: Option<&str>) -> usize {
+    match raw.map(|v| v.trim().to_ascii_lowercase()) {
+        None => 512 * 1024,
+        Some(v) if matches!(v.as_str(), "" | "on" | "true" | "yes") => 512 * 1024,
+        Some(v) if matches!(v.as_str(), "0" | "off" | "false" | "no") => 0,
+        Some(v) => v.parse::<usize>().ok().map(|kb| kb.saturating_mul(1024)).unwrap_or(512 * 1024),
+    }
+}
+
+fn direct_par_min_bytes() -> usize {
+    static MIN: OnceLock<usize> = OnceLock::new();
+    *MIN.get_or_init(|| parse_direct_par_kb(std::env::var("LARP_HEAP_DIRECT_PAR_KB").ok().as_deref()))
+}
+
+fn direct_chunks(src: usize, dst: usize, len: usize) -> Vec<(usize, usize, usize)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let chunk = (len / 4).max(64).next_multiple_of(64);
+    let mut out = Vec::with_capacity(4);
+    let mut off = 0usize;
+    while off < len {
+        let take_len = (len - off).min(chunk);
+        out.push((src + off, dst + off, take_len));
+        off += take_len;
+    }
+    out
+}
+
+fn take_direct(src: usize, dst: *mut u8, len: usize) {
+    let min_bytes = direct_par_min_bytes();
+    if min_bytes == 0 || len < min_bytes {
+        take(src, dst, len);
+        return;
+    }
+    let slices = direct_chunks(src, dst as usize, len);
+    if slices.len() <= 1 {
+        take(src, dst, len);
+        return;
+    }
+    crate::shadow::wide_for_each(slices, |(s, d, l)| {
+        take(s, d as *mut u8, l);
+        direct::drain();
+    });
+}
+
 fn thread_prof_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -2239,7 +2285,7 @@ fn written_in_place(
                 }
                 if thread_prof_enabled() {
                     let t0 = std::time::Instant::now();
-                    take(a, dst, len);
+                    take_direct(a, dst, len);
                     let elapsed = t0.elapsed();
                     if elapsed >= std::time::Duration::from_millis(1) {
                         static LOGGED: AtomicUsize = AtomicUsize::new(0);
@@ -2258,7 +2304,7 @@ fn written_in_place(
                         }
                     }
                 } else {
-                    take(a, dst, len);
+                    take_direct(a, dst, len);
                 }
                 Put::Done
             },
@@ -2545,7 +2591,7 @@ fn wait_for_writers<'a>(writers: impl Iterator<Item = &'a AtomicUsize> + Clone) 
         spins += 1;
         if spins < 64 {
             std::hint::spin_loop();
-        } else if spins < 320 {
+        } else if spins < 80 {
             since.get_or_insert_with(std::time::Instant::now);
             std::thread::yield_now();
         } else {
@@ -6454,5 +6500,25 @@ mod tests {
         let mut multi = vec![(10, 1), (30, 3)];
         merge_in_seq(&mut multi, [vec![(20, 2)], vec![(5, 0), (25, 4)]], |x| x.0);
         assert_eq!(multi, [(5, 0), (10, 1), (20, 2), (25, 4), (30, 3)]);
+    }
+
+    #[test]
+    fn direct_chunks_and_par_kb_parsing() {
+        assert_eq!(super::parse_direct_par_kb(None), 512 * 1024);
+        assert_eq!(super::parse_direct_par_kb(Some("")), 512 * 1024);
+        assert_eq!(super::parse_direct_par_kb(Some("0")), 0);
+        assert_eq!(super::parse_direct_par_kb(Some("off")), 0);
+        assert_eq!(super::parse_direct_par_kb(Some("256")), 256 * 1024);
+        for len in [0usize, 1, 524_288, 524_289, 12_042_624] {
+            let chunks = super::direct_chunks(0x1000, 0x2000, len);
+            let mut cursor = 0usize;
+            for (s, d, l) in chunks {
+                assert_eq!(s, 0x1000 + cursor);
+                assert_eq!(d, 0x2000 + cursor);
+                assert!(l > 0);
+                cursor += l;
+            }
+            assert_eq!(cursor, len);
+        }
     }
 }

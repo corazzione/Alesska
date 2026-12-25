@@ -269,6 +269,21 @@ pub(super) fn bridge(gap: u64) -> u64 {
     if in_use() { gap.min(SPAN as u64 - 1) } else { gap }
 }
 
+fn parse_max_in_place_bytes(raw: Option<&str>) -> usize {
+    match raw.map(str::trim) {
+        None | Some("") | Some("0") => 0,
+        Some(v) => v.parse::<usize>().unwrap_or(0),
+    }
+}
+
+/// Optional cap on direct WC in-place writes (`LARP_HEAP_DIRECT_MAX_BYTES`,
+/// default `0` = unlimited). Ranges larger than this route through cached RAM
+/// staging + the DMA copy queue instead of stalling `wait_lanes()` on CPU WC stores.
+pub(super) fn max_in_place_bytes() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| parse_max_in_place_bytes(std::env::var("LARP_HEAP_DIRECT_MAX_BYTES").ok().as_deref()))
+}
+
 impl Marks {
     /// For a heap of `heap_len` bytes mapped at `map` whose first fill is
     /// queued: every stripe waits for its cut.
@@ -369,13 +384,16 @@ impl Marks {
         // way and not for those that still wait for their turn.
         let writing = lane.enter(&self.epoch);
         let cut = clock.cut.load(Acquire);
-        // P0: between a cut and its execute, as in [`may`].
-        let verdict = if clock.executed.load(Acquire) != cut {
+        let len = to - from;
+        let max_bytes = max_in_place_bytes();
+        // P0: between a cut and its execute, as in [`may`]. Also bypass direct
+        // WC writes above the optional DMA threshold (`LARP_HEAP_DIRECT_MAX_BYTES`).
+        let verdict = if (max_bytes > 0 && len > max_bytes) || clock.executed.load(Acquire) != cut {
             Verdict::InFlight
         } else {
             self.check(from, to, finished(), cut)
         };
-        lane.count(verdict, to - from);
+        lane.count(verdict, len);
         if verdict == Verdict::InPlace {
             self.wrote(from, to, cut);
             return write((self.map + from) as *mut u8);
@@ -554,7 +572,7 @@ pub(super) fn writing(n: usize) -> u64 {
 /// Drains the processor's write-combining buffers: an `SFENCE` on x86-64
 /// (cheaper than a full `SeqCst` fence, and enough: only the CPU's WC stores
 /// must land before the GPU is told), a `SeqCst` fence elsewhere.
-fn drain() {
+pub(super) fn drain() {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: `SFENCE` only orders the CPU's own stores; no memory is
     // touched.
@@ -1653,5 +1671,15 @@ mod sharded_tests {
         });
         assert!(counts.iter().all(|&n| n > 1_000), "{counts:?} over {number} submissions");
         println!("in place, behind a copy, seen in flight: {counts:?} over {number} submissions");
+    }
+
+    #[test]
+    fn parse_max_in_place_bytes_handles_defaults_and_invalid() {
+        assert_eq!(super::parse_max_in_place_bytes(None), 0);
+        assert_eq!(super::parse_max_in_place_bytes(Some("")), 0);
+        assert_eq!(super::parse_max_in_place_bytes(Some("0")), 0);
+        assert_eq!(super::parse_max_in_place_bytes(Some("2097152")), 2_097_152);
+        assert_eq!(super::parse_max_in_place_bytes(Some(" 4194304 ")), 4_194_304);
+        assert_eq!(super::parse_max_in_place_bytes(Some("bogus")), 0);
     }
 }
