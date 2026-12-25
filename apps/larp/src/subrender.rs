@@ -269,6 +269,24 @@ mod tests {
     }
 
     #[test]
+    fn pack_tail_orders_by_end_offset_under_max() {
+        let earlier = pack_tail(12_000, 9_500, 134);
+        let later = pack_tail(12_001, 500, 3);
+        assert!(later > earlier);
+        assert_eq!(unpack_tail(earlier), (12_000, 9_500, 134));
+        assert_eq!(unpack_tail(later), (12_001, 500, 3));
+        assert_eq!(tail_slot_for(1, 1, 0, 0), 128);
+        assert_eq!(tail_slot_for(1, 5, 0, 0), 129);
+        assert_eq!(tail_slot_for(1, 2, 0, 0), 130);
+        assert_eq!(tail_slot_for(1, 3, 0, 0), 131);
+        assert_eq!(tail_slot_for(11, 0, 1, 0), 132);
+        assert_eq!(tail_slot_for(11, 0, 2, 0), 133);
+        assert_eq!(tail_slot_for(78, 0, 0, 1), 134);
+        assert_eq!(tail_slot_for(78, 0, 0, 2), 135);
+        assert_eq!(tail_slot_for(36, 0, 0, 0), 36);
+    }
+
+    #[test]
     fn clearing_reused_record_preserves_cached_cells() {
         let entry = 0x1234_5680;
         let cells: [&AtomicU64; 6] = std::array::from_fn(|n| {
@@ -3057,6 +3075,10 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     P78_SPLIT_ACTIVE_THIS_FRAME.store(p78_split, Ordering::Release);
     let before = LATE_PRODUCER_BIASES.get();
     let prof_t0 = lighting_prof_enabled().then(std::time::Instant::now);
+    if prof_t0.is_some() {
+        FRAME_LAST_PACKED.store(0, Ordering::Relaxed);
+        RUN_START_US.store(light_prof_now_us(), Ordering::Release);
+    }
     let result = original(list, b, c, d);
     // Wake any worker whose start was still deferred before the frame's
     // flags go. Split roles do not depend on these flags (a part is known by
@@ -3075,9 +3097,24 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
         thread_local! {
             static RUN_PROF: std::cell::Cell<(Option<std::time::Instant>, u64, u64, u32)> =
                 const { std::cell::Cell::new((None, 0, 0, 0)) };
+            static TAIL_PROF: std::cell::RefCell<([(u32, u64, u64); TAIL_SLOTS], u64)> =
+                const { std::cell::RefCell::new(([(0, 0, 0); TAIL_SLOTS], 0)) };
         }
         let now = std::time::Instant::now();
         let dur_us = now.saturating_duration_since(t0).as_micros() as u64;
+        let last_packed = FRAME_LAST_PACKED.load(Ordering::Relaxed);
+        if last_packed != 0 {
+            let (end_off, task_dur, slot) = unpack_tail(last_packed);
+            if slot < TAIL_SLOTS {
+                TAIL_PROF.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    st.0[slot].0 = st.0[slot].0.saturating_add(1);
+                    st.0[slot].1 = st.0[slot].1.saturating_add(end_off);
+                    st.0[slot].2 = st.0[slot].2.saturating_add(task_dur);
+                    st.1 = st.1.saturating_add(dur_us.saturating_sub(end_off));
+                });
+            }
+        }
         RUN_PROF.with(|cell| {
             let (prev_end, sum_dur, sum_gap, count) = cell.get();
             let gap_us = prev_end.map_or(0, |e| t0.saturating_duration_since(e).as_micros() as u64);
@@ -3114,6 +3151,38 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
                     total_cpu_us as f64 / 120_000.0,
                     top_str.join(" ")
                 );
+                TAIL_PROF.with(|tail_cell| {
+                    let mut st = tail_cell.borrow_mut();
+                    let mut trows: Vec<(usize, u32, u64, u64)> = st
+                        .0
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, &(wins, sum_end, sum_task_dur))| {
+                            (wins > 0).then_some((slot, wins, sum_end, sum_task_dur))
+                        })
+                        .collect();
+                    trows.sort_unstable_by_key(|r| std::cmp::Reverse(r.1));
+                    let tail_gap_ms = st.1 as f64 / 120_000.0;
+                    let top_tail: Vec<String> = trows
+                        .iter()
+                        .take(8)
+                        .map(|&(slot, wins, sum_end, sum_task_dur)| {
+                            let avg_end_ms = sum_end as f64 / (f64::from(wins) * 1000.0);
+                            let avg_dur_ms = sum_task_dur as f64 / (f64::from(wins) * 1000.0);
+                            let avg_start_ms = (avg_end_ms - avg_dur_ms).max(0.0);
+                            format!(
+                                "{}={wins}fr(start={avg_start_ms:.2}ms dur={avg_dur_ms:.2}ms end={avg_end_ms:.2}ms)",
+                                tail_slot_name(slot)
+                            )
+                        })
+                        .collect();
+                    tracing::info!(
+                        "PHASE_TAIL_PROF (120fr): run_ms={dur_ms:.2} tail_gap_ms={tail_gap_ms:.2} top=[{}]",
+                        top_tail.join(" ")
+                    );
+                    st.0 = [(0, 0, 0); TAIL_SLOTS];
+                    st.1 = 0;
+                });
                 cell.set((Some(now), 0, 0, 0));
             } else {
                 cell.set((Some(now), sum_dur, sum_gap, count));
@@ -5614,6 +5683,51 @@ static LIGHT_63B4_TARGET: AtomicUsize = AtomicUsize::new(0);
 static PHASE_PROF_US: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
 static PHASE_PROF_RVA: [AtomicUsize; 128] = [const { AtomicUsize::new(0) }; 128];
 static PHASE_PROF_CNT: [AtomicU32; 128] = [const { AtomicU32::new(0) }; 128];
+const TAIL_SLOTS: usize = 136;
+static RUN_START_US: AtomicU64 = AtomicU64::new(0);
+static FRAME_LAST_PACKED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn pack_tail(end_off_us: u64, dur_us: u64, slot: usize) -> u64 {
+    ((end_off_us.min(0xFF_FFFF)) << 40) | ((dur_us.min(0xFF_FFFF)) << 16) | ((slot as u64) & 0xFFFF)
+}
+
+#[inline]
+fn unpack_tail(packed: u64) -> (u64, u64, usize) {
+    (packed >> 40, (packed >> 16) & 0xFF_FFFF, (packed & 0xFFFF) as usize)
+}
+
+#[inline]
+fn tail_slot_for(prof_pid: usize, light_kind: u8, p11_kind: u8, p78_kind: u8) -> usize {
+    match (light_kind, p11_kind, p78_kind) {
+        (1, _, _) => 128,
+        (5, _, _) => 129,
+        (2, _, _) => 130,
+        (3, _, _) => 131,
+        (_, 1, _) => 132,
+        (_, 2, _) => 133,
+        (_, _, 1) => 134,
+        (_, _, 2) => 135,
+        _ => prof_pid.min(127),
+    }
+}
+
+fn tail_slot_name(slot: usize) -> String {
+    match slot {
+        128 => "LightA1".to_string(),
+        129 => "LightA2".to_string(),
+        130 => "LightB".to_string(),
+        131 => "LightC".to_string(),
+        132 => "P11A".to_string(),
+        133 => "P11B".to_string(),
+        134 => "P78A".to_string(),
+        135 => "P78B".to_string(),
+        _ => {
+            let rva = PHASE_PROF_RVA.get(slot).map_or(0, |a| a.load(Ordering::Relaxed));
+            format!("p{slot}(+0x{rva:x})")
+        }
+    }
+}
 
 #[unsafe(no_mangle)]
 static LIGHT_3F_RESUME: AtomicUsize = AtomicUsize::new(0);
@@ -7923,11 +8037,17 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         exec(task, gctx, async_ctx)
     };
 
-    let dt = if t0 != 0 { light_prof_now_us().saturating_sub(t0) } else { 0 };
+    let end_us = if t0 != 0 { light_prof_now_us() } else { 0 };
+    let dt = if t0 != 0 { end_us.saturating_sub(t0) } else { 0 };
     if lighting_prof_enabled() && dt > 0 {
         PHASE_PROF_US[prof_pid].fetch_add(dt, Ordering::Relaxed);
         PHASE_PROF_CNT[prof_pid].fetch_add(1, Ordering::Relaxed);
         PHASE_PROF_RVA[prof_pid].store(prof_rva, Ordering::Relaxed);
+        let start = RUN_START_US.load(Ordering::Acquire);
+        if start != 0 && end_us >= start {
+            let slot = tail_slot_for(prof_pid, light_kind, p11_kind, p78_kind);
+            FRAME_LAST_PACKED.fetch_max(pack_tail(end_us - start, dt, slot), Ordering::Relaxed);
+        }
     }
     if track_ema
         && let Some(slot) = ema_slot
