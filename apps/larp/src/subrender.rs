@@ -985,6 +985,11 @@ mod tests {
         assert_eq!(target_of(SITE_LIGHT_4E), 0x0036_9A50);
         assert_eq!(target_of(SITE_P11_58), 0x0036_9A50);
         assert_eq!(target_of(SITE_P11_6D), 0x0036_9A50);
+        assert_eq!(target_of(SITE_P11_6B), 0x0036_9A50);
+        assert_eq!(
+            &P11_6B_TARGET_CHECK.expected[11..16],
+            &SITE_P11_6B.expected,
+        );
         assert_eq!(target_of(SITE_P78_BODY_CALL), P78_BODY_RVA);
         assert_eq!(target_of(SITE_P78_3B_MID), P78_MID3B_CALLEE_RVA);
         assert_eq!(target_of(SITE_P78_STAGE4), P78_STAGE4_CALLEE_RVA);
@@ -3556,12 +3561,17 @@ const LIGHT_4WAY_TARGET_CHECKS: [ByteCheck; 5] = [
 
 const SITE_P11_58: CallSitePatch = CallSitePatch { name: "p11_at_58", rva: 0x0125_8B62, expected: [0xE8, 0xE9, 0x0E, 0x11, 0xFF] };
 const SITE_P11_6D: CallSitePatch = CallSitePatch { name: "p11_at_6d", rva: 0x0125_90BA, expected: [0xE8, 0x91, 0x09, 0x11, 0xFF] };
-const SITE_P11_PROF_6B: CallSitePatch =
-    CallSitePatch { name: "p11_prof_6b", rva: 0x0125_8ED8, expected: [0xE8, 0x73, 0x0B, 0x11, 0xFF] };
+const SITE_P11_6B: CallSitePatch =
+    CallSitePatch { name: "p11_at_6b", rva: 0x0125_8ED8, expected: [0xE8, 0x73, 0x0B, 0x11, 0xFF] };
 const SITE_P11_PROF_6C: CallSitePatch =
     CallSitePatch { name: "p11_prof_6c", rva: 0x0125_9004, expected: [0xE8, 0x47, 0x0A, 0x11, 0xFF] };
 const SITE_P78_PROF_GATHER: CallSitePatch =
     CallSitePatch { name: "p78_prof_gather", rva: 0x016E_FAB6, expected: [0xE8, 0x15, 0x25, 0xB7, 0x01] };
+const P11_6B_TARGET_CHECK: ByteCheck = ByteCheck {
+    name: "p11 0x6b target",
+    rva: 0x0125_8ECD,
+    expected: &[0x49, 0x8B, 0x0F, 0xBA, 0x6B, 0x00, 0x00, 0x00, 0x4C, 0x01, 0xF3, 0xE8, 0x73, 0x0B, 0x11, 0xFF],
+};
 const P11_CLEANUP: usize = 0x0125_9370;
 const P11_TARGET_CHECKS: [ByteCheck; 7] = [
     // Part B's scene colour UAV request (`p11_track_scene_uav`): the UAV
@@ -4990,6 +5000,11 @@ fn p11_split_enabled() -> bool {
     *ON.get_or_init(|| default_on(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
 }
 
+fn p11_split_6b_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| default_on(std::env::var("LARP_P11_SPLIT_6B").ok().as_deref()))
+}
+
 fn parse_p78_split(val: Option<&str>, ccd_split: bool) -> bool {
     match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "true" | "on" | "yes") => true,
@@ -5199,6 +5214,7 @@ static SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
 static SPLIT_3WAY_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
 static SPLIT_4WAY_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
 static P11_SPLIT_INSTALLED: AtomicBool = AtomicBool::new(false);
+static P11_SPLIT_AT_6B: AtomicBool = AtomicBool::new(false);
 static P11_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
 static P78_SPLIT_INSTALLED: AtomicBool = AtomicBool::new(false);
 static P78_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
@@ -6514,15 +6530,16 @@ extern "C" fn on_light_at_49() -> usize {
 
 /// Called by `larp_p11_at_58` (`0x1258b62: call 0x369a50`, Marker `0x58`).
 /// For P11 Part B (`role == 2`), binds the per-worker viewport (`0x5003ee0`)
-/// and depth/color global (`0x50cc3c0(0)`), then jumps to `0x12590b2` (`0x6d`).
-extern "C" fn on_p11_at_58(this_ptr: usize) -> usize {
+/// and depth/color global (`0x50cc3c0(0)`), then jumps to `0x1258edd` (`0x6b`,
+/// when `P11_SPLIT_AT_6B`) or `0x12590b2` (`0x6d`).
+extern "C" fn on_p11_at_58(this_ptr: usize, vp_out: *mut usize) -> usize {
     if TLS_P11_ROLE.with(Cell::get) != 2 {
         return 0;
     }
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: called on P11 Part B's worker after Prolog set `r15 = tls+0x12a8`,
     // `rsi = gctx`, `rdi = this_ptr`. Replays the exact per-worker viewport and
-    // global binding active at `0x12590b2`.
+    // global binding active at the split target.
     unsafe {
         let tls = read_tls_base();
         let gctx = *((tls + 0x12A8) as *const usize);
@@ -6551,6 +6568,16 @@ extern "C" fn on_p11_at_58(this_ptr: usize) -> usize {
             let track: TrackScene = std::mem::transmute(base + 0x04DB_CE00);
             let limit = *((base + 0x0A94_3AB8) as *const u16);
             p11_track_scene_uav(gctx, scene_uav(), limit, track);
+        }
+        if P11_SPLIT_AT_6B.load(Ordering::Relaxed) {
+            if gctx != 0 {
+                let marker: extern "system" fn(usize, u32) = std::mem::transmute(base + 0x0036_9A50);
+                marker(gctx, 0x6B);
+            }
+            if !vp_out.is_null() {
+                *vp_out = vp_ptr;
+            }
+            return base + 0x0125_8EDD;
         }
     }
     base + 0x0125_90B2
@@ -7117,18 +7144,21 @@ larp_p11_at_58:
     push rdx
     push r8
     push r9
-    sub rsp, 0x60
+    sub rsp, 0x70
     movups [rsp + 0x20], xmm0
     movups [rsp + 0x30], xmm1
     movups [rsp + 0x40], xmm2
     movups [rsp + 0x50], xmm3
+    mov qword ptr [rsp + 0x60], 0
     mov rcx, rdi
+    lea rdx, [rsp + 0x60]
     call {on_p11_58}
+    mov r10, [rsp + 0x60]
     movups xmm0, [rsp + 0x20]
     movups xmm1, [rsp + 0x30]
     movups xmm2, [rsp + 0x40]
     movups xmm3, [rsp + 0x50]
-    add rsp, 0x60
+    add rsp, 0x70
     pop r9
     pop r8
     pop rdx
@@ -7138,6 +7168,10 @@ larp_p11_at_58:
     call qword ptr [rip + {marker_target}]
     jmp qword ptr [rip + {resume_p11_58}]
 1:
+    test r10, r10
+    jz 2f
+    mov rbx, r10
+2:
     jmp rax
 
     .globl larp_p11_at_6d
@@ -7793,12 +7827,19 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
                 if fr % 120 == 0 {
                     let a_ms = P11_PROF_A_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
                     let b_ms = P11_PROF_B_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-                    let m1 = P11_PROF_58_6B_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-                    let m2 = P11_PROF_6B_6C_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-                    let m3 = P11_PROF_6C_6D_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-                    tracing::info!(
-                        "P11_SPLIT_PROF (120fr): p11A={a_ms:.2}ms(58_6b={m1:.2}ms 6b_6c={m2:.2}ms 6c_6d={m3:.2}ms) p11B={b_ms:.2}ms"
-                    );
+                    if P11_SPLIT_AT_6B.load(Ordering::Relaxed) {
+                        P11_PROF_58_6B_US.swap(0, Ordering::Relaxed);
+                        P11_PROF_6B_6C_US.swap(0, Ordering::Relaxed);
+                        P11_PROF_6C_6D_US.swap(0, Ordering::Relaxed);
+                        tracing::info!("P11_SPLIT_PROF (120fr): p11A={a_ms:.2}ms p11B={b_ms:.2}ms (split=6b)");
+                    } else {
+                        let m1 = P11_PROF_58_6B_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                        let m2 = P11_PROF_6B_6C_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                        let m3 = P11_PROF_6C_6D_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                        tracing::info!(
+                            "P11_SPLIT_PROF (120fr): p11A={a_ms:.2}ms(58_6b={m1:.2}ms 6b_6c={m2:.2}ms 6c_6d={m3:.2}ms) p11B={b_ms:.2}ms"
+                        );
+                    }
                 }
             }
         }
@@ -8076,27 +8117,40 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
 
         // 5. Phase 11 split (verified and placed whole or not at all).
         if free_ok && want_p11_split {
+            let use_6b = p11_split_6b_enabled() && verify_byte_checks(base, &[P11_6B_TARGET_CHECK]).is_ok();
+            let cut_site = if use_6b { SITE_P11_6B } else { SITE_P11_6D };
+            P11_6D_RESUME.store(base + cut_site.rva + 5, Ordering::Release);
             let p11 = verify_byte_checks(base, &P11_TARGET_CHECKS).and_then(|()| {
                 install_sites(
                     base,
                     &[
                         (SITE_P11_58, jump(larp_p11_at_58 as *const () as usize)),
-                        (SITE_P11_6D, jump(larp_p11_at_6d as *const () as usize)),
+                        (cut_site, jump(larp_p11_at_6d as *const () as usize)),
                     ],
                 )
             });
             match p11 {
                 Ok(()) => {
+                    P11_SPLIT_AT_6B.store(use_6b, Ordering::Release);
                     P11_SPLIT_INSTALLED.store(true, Ordering::Release);
-                    tracing::info!("phase=11 split: installed (Part A=0x58..0x6c, Part B=0x6d..0x6f)");
+                    if use_6b {
+                        tracing::info!("phase=11 split: installed at 0x6b (Part A=0x58..0x6a, Part B=0x6b..0x6f, LARP_P11_SPLIT_6B=1)");
+                    } else {
+                        tracing::info!("phase=11 split: installed (Part A=0x58..0x6c, Part B=0x6d..0x6f)");
+                    }
                     if lighting_prof_enabled() {
-                        if let Err(e) = install_sites(
-                            base,
-                            &[
-                                (SITE_P11_PROF_6B, call(p11_prof_at_6b as *const () as usize)),
-                                (SITE_P11_PROF_6C, call(p11_prof_at_6c as *const () as usize)),
-                            ],
-                        ) {
+                        let res = if use_6b {
+                            install_sites(base, &[(SITE_P11_PROF_6C, call(p11_prof_at_6c as *const () as usize))])
+                        } else {
+                            install_sites(
+                                base,
+                                &[
+                                    (SITE_P11_6B, call(p11_prof_at_6b as *const () as usize)),
+                                    (SITE_P11_PROF_6C, call(p11_prof_at_6c as *const () as usize)),
+                                ],
+                            )
+                        };
+                        if let Err(e) = res {
                             tracing::warn!("phase=11 prof markers not placed: {e}");
                         }
                     }
