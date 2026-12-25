@@ -4798,7 +4798,8 @@ fn check_barrier_support(query: windows::core::Result<bool>) -> Result<(), Devic
 }
 
 /// Two held copies per set, so alternating colliding views stay lock-free.
-const HELD_LATELY_SETS: usize = 64;
+const HELD_LATELY_SETS: usize = 256;
+const _: () = assert!(HELD_LATELY_SETS == 1 << 8);
 type HeldLately = [HeldSet; HELD_LATELY_SETS];
 
 #[derive(Default)]
@@ -4908,7 +4909,7 @@ impl UsedSet {
 
 #[inline(always)]
 fn held_lately_set(copy: usize) -> usize {
-    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
 }
 
 /// Dirty-field bitmask on [`HostList`] so [`HostList::clear`], submission

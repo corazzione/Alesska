@@ -318,7 +318,7 @@ mod bind_prof {
         "multi_tbl",
         "own_built",
     ];
-    const BL_BUCKETS: usize = 18;
+    const BL_BUCKETS: usize = 21;
     const BL_NAMES: [&str; BL_BUCKETS] = [
         "bl_carry",        // 0  (stand: carry hit)
         "bl_fed",          // 1  (stand: fed bytes hit)
@@ -328,16 +328,19 @@ mod bind_prof {
         "bl_memo",         // 5  (list_entry: staged_memo hit)
         "bl_quick",        // 6  (list_entry: ProbeOrTake::Quick)
         "bl_fast_tex",     // 7  (list_entry: ProbeOrTake::Fast && texture)
-        "bl_fbuf_owned",   // 8  (list_entry: Fast !texture, !Uav, answer only_held)
+        "bl_fbuf_own_1st", // 8  (list_entry: Fast !texture, !Uav, answer only_held, first hold)
         "bl_fbuf_refresh", // 9  (list_entry: Fast !texture, !Uav, answer !only_held)
         "bl_fbuf_uav_buf", // 10 (list_entry: Fast !texture, Uav, answer.is_some() or !View::Unordered)
         "bl_fbuf_uav_tex", // 11 (list_entry: Fast !texture, Uav, View::Unordered && answer.is_none())
         "bl_fbuf_other",   // 12 (list_entry: Fast !texture, !Uav, answer.is_none() e.g. try_buffer_copy/RTAS)
-        "bl_slow_made",    // 13 (list_entry: Slow Staged, taken.made)
-        "bl_slow_fb",      // 14 (list_entry: Slow Staged, !made && Found::Fallback)
+        "bl_slow_made_k",  // 13 (list_entry: Slow Staged, taken.made && !is_framed)
+        "bl_slow_fb_k",    // 14 (list_entry: Slow Staged, !made && Found::Fallback && !is_framed)
         "bl_slow_tbl",     // 15 (list_entry: Slow Staged, !made && Found != Fallback)
         "bl_slow_other",   // 16 (list_entry: Slow Direct/Other/Refused/Unavailable/Gone)
         "bl_non_staged",   // 17 (list_entry: non-staged fallback)
+        "bl_slow_made_f",  // 18 (list_entry: Slow Staged, taken.made && is_framed)
+        "bl_slow_fb_f",    // 19 (list_entry: Slow Staged, !made && Found::Fallback && is_framed)
+        "bl_fbuf_own_rep", // 20 (list_entry: Fast !texture, !Uav, answer only_held, repeat hold)
     ];
     const BL_TLS_FLUSH: u32 = 64;
     #[derive(Clone, Copy)]
@@ -1370,6 +1373,10 @@ pub(crate) struct State {
     kept_list: u64,
     /// Raw COM pointers already kept on `kept_list`.
     kept_ptrs: crate::host::FastSet<usize>,
+    /// `HostList::id` for which `held_copies` applies (skipping repeat `HostList::hold_copy`).
+    held_copies_list: u64,
+    /// Raw `Arc<Shadow>` pointers already held on `held_copies_list`.
+    held_copies: crate::host::FastSet<usize>,
     /// PSO raw pointers whose name has already been recorded on `kept_list`.
     noted_pipelines: crate::host::FastSet<usize>,
     /// Buffered free-threaded `IUnknown` holds flushed via `HostList::keep_batch`.
@@ -7729,6 +7736,8 @@ impl State {
             fed_held,
             kept_list,
             kept_ptrs,
+            held_copies_list,
+            held_copies,
             noted_pipelines,
             kept_unk,
             cbv_cache_key,
@@ -7851,6 +7860,8 @@ impl State {
         *fed_held = (0, 0);
         *kept_list = 0;
         kept_ptrs.clear();
+        *held_copies_list = 0;
+        held_copies.clear();
         noted_pipelines.clear();
         kept_unk.reuse();
         *cbv_cache_key = Default::default();
@@ -8009,6 +8020,8 @@ impl State {
             fed_held: _,
             kept_list: _,
             kept_ptrs: _,
+            held_copies_list: _,
+            held_copies: _,
             noted_pipelines: _,
             kept_unk: _,
             cbv_cache_key: _,
@@ -14057,7 +14070,13 @@ impl State {
                 };
                 if !view_steady {
                     *seen_synced = false;
-                    if let Some(steady) = readable(list, kind, fast.taken.view(), Some(&fast.taken)).ok()?
+                    if let Some(steady) = readable_with_held(
+                        list,
+                        kind,
+                        fast.taken.view(),
+                        Some(&fast.taken),
+                        Some((&mut self.held_copies_list, &mut self.held_copies)),
+                    ).ok()?
                         && let Some(n) = n
                         && !fast.has_why
                     {
@@ -14149,7 +14168,15 @@ impl State {
         let slot_key = (heap_key, r.i, r.generation, if uav { base_shape } else { encoded_shape });
         if let Some(cached) = self.table_srv_slot_cache.get_mut(&slot_key) {
             let binding = cached
-                .reuse(kind, already_readable, list.texture_writes(), || readable(list, kind, &view, None))
+                .reuse(kind, already_readable, list.texture_writes(), || {
+                    readable_with_held(
+                        list,
+                        kind,
+                        &view,
+                        None,
+                        Some((&mut self.held_copies_list, &mut self.held_copies)),
+                    )
+                })
                 .ok()?;
             if cached.steady.is_none() || uav {
                 *steady_out = false;
@@ -14242,7 +14269,17 @@ impl State {
             }
         };
         // The staged path tracks its own readiness in Seen.
-        let steady = if already_readable { None } else { readable(list, kind, &view, None).ok()? };
+        let steady = if already_readable {
+            None
+        } else {
+            readable_with_held(
+                list,
+                kind,
+                &view,
+                None,
+                Some((&mut self.held_copies_list, &mut self.held_copies)),
+            ).ok()?
+        };
         let actual = host.slot_shape(slot);
         if actual == base_shape {
             let bias = if is_raw_view { u32::from(host.slot_shift(slot)) } else { 0 };
@@ -15454,7 +15491,13 @@ impl State {
                     if self.staged_memo.enabled && n.is_some() && why_zero {
                         self.staged_memo.insert(&r, word, texture, shape, shift);
                     }
-                    return Ok(match readable(list, kind, taken.view(), Some(&taken))? {
+                    return Ok(match readable_with_held(
+                        list,
+                        kind,
+                        taken.view(),
+                        Some(&taken),
+                        Some((&mut self.held_copies_list, &mut self.held_copies)),
+                    )? {
                         Some(steady) if n.is_some_and(|n| self.seen.named.test(n)) => {
                             self.seen.made_ready(list, n.unwrap(), steady);
                             Some(steady.lasts())
@@ -15467,7 +15510,13 @@ impl State {
         }
         Ok(match decoded_view(record) {
             Some(View::Constant(..)) | None => Some(Lasts::List),
-            Some(view) => readable(list, kind, &view, None)?.map(Steady::lasts),
+            Some(view) => readable_with_held(
+                list,
+                kind,
+                &view,
+                None,
+                Some((&mut self.held_copies_list, &mut self.held_copies)),
+            )?.map(Steady::lasts),
         })
     }
 
@@ -15742,11 +15791,6 @@ impl State {
             bind_prof::note_bl(bl_prof, 5, t_le);
             return Some(Entry { shift: e.bias() as u8, word: e.slot, owed: ready.is_none(), lasts, own: Own::None });
         }
-        // What follows a view's slot: its memory made readable if the stage
-        // reads the entry.
-        let after = |view: &View, staged: Option<&stage::Taken>| {
-            if read { readable(list, kind, view, staged) } else { Ok(None) }
-        };
         // A buffer view the stage reads left null: counted by why for the
         // stage's program (`crate::nullviews`).
         #[cfg(feature = "diagnostics")]
@@ -15831,7 +15875,17 @@ impl State {
                                         index
                                     }
                                 };
-                                let steady = after(&view, None).ok()?;
+                                let steady = if read {
+                                    readable_with_held(
+                                        list,
+                                        kind,
+                                        &view,
+                                        None,
+                                        Some((&mut self.held_copies_list, &mut self.held_copies)),
+                                    ).ok()?
+                                } else {
+                                    None
+                                };
                                 count(single_kind);
                                 as_constants();
                                 bind_prof::note_bl(bl_prof, 16, t_le);
@@ -15882,8 +15936,26 @@ impl State {
                     } else {
                         n.and_then(|n| self.seen.ready(list, n, kind, texture))
                     };
+                    let was_held = bl_prof
+                        && !from_slow
+                        && !texture
+                        && kind != ResourceType::Uav
+                        && self.held_copies_list == list.id()
+                        && taken.answer().is_some_and(|((s, ..), ..)| {
+                            s.only_held() && self.held_copies.contains(&(std::sync::Arc::as_ptr(s) as usize))
+                        });
                     if ready.is_none()
-                        && let Some(steady) = after(taken.view(), Some(&taken)).ok()?
+                        && let Some(steady) = if read {
+                            readable_with_held(
+                                list,
+                                kind,
+                                taken.view(),
+                                Some(&taken),
+                                Some((&mut self.held_copies_list, &mut self.held_copies)),
+                            ).ok()?
+                        } else {
+                            None
+                        }
                         && let Some(n) = n
                         && why == 0
                     {
@@ -15896,9 +15968,9 @@ impl State {
                     if bl_prof {
                         let bucket = if from_slow {
                             if taken.made {
-                                13
+                                if taken.is_framed() { 18 } else { 13 }
                             } else if taken.found == Found::Fallback {
-                                14
+                                if taken.is_framed() { 19 } else { 14 }
                             } else {
                                 15
                             }
@@ -15912,7 +15984,9 @@ impl State {
                             }
                         } else {
                             match taken.answer() {
-                                Some(((shadow, ..), ..)) if shadow.only_held() => 8,
+                                Some(((shadow, ..), ..)) if shadow.only_held() => {
+                                    if was_held { 20 } else { 8 }
+                                }
                                 Some(_) => 9,
                                 None => 12,
                             }
@@ -17844,6 +17918,16 @@ fn readable(
     view: &View,
     staged: Option<&crate::descriptor::stage::Taken>,
 ) -> Lookup<Steady> {
+    readable_with_held(list, kind, view, staged, None)
+}
+
+fn readable_with_held(
+    list: &HostList,
+    kind: ResourceType,
+    view: &View,
+    staged: Option<&crate::descriptor::stage::Taken>,
+    held_copies: Option<(&mut u64, &mut crate::host::FastSet<usize>)>,
+) -> Lookup<Steady> {
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
     #[cfg(feature = "diagnostics")]
@@ -17940,7 +18024,30 @@ fn readable(
         // A read-only use must leave that first write visible to the list.
         let declared = kind == ResourceType::Uav && !shadow.writes_stay();
         if shadow.only_held() {
-            let _first = shadow.owned_use(list, address, len, Ask::sized(who, len));
+            #[cfg(feature = "diagnostics")]
+            let _first = {
+                let _ = held_copies;
+                shadow.owned_use(list, address, len, Ask::sized(who, len))
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let need_hold = match held_copies {
+                    Some((held_list, held_set)) => {
+                        let id = list.id();
+                        if *held_list != id {
+                            held_set.clear();
+                            *held_list = id;
+                        }
+                        held_set.insert(std::sync::Arc::as_ptr(shadow) as usize)
+                    }
+                    None => true,
+                };
+                if need_hold {
+                    shadow.owned_use(list, address, len, Ask::sized(who, len));
+                } else {
+                    shadow.note_owned_use(list, address, len, Ask::sized(who, len));
+                }
+            }
             steady = match (shadow.uploaded(), declared) {
                 (_, true) => None,
                 (true, false) => Some(Steady::Object),
@@ -21374,6 +21481,8 @@ mod tests {
         s.fed_srv_pad_cache.insert((0x1004, 4, 16), 0x2100);
         s.kept_list = 5;
         s.kept_ptrs.insert(0x1234);
+        s.held_copies_list = 5;
+        s.held_copies.insert(0x5678);
         s.noted_pipelines.insert(0x1234);
         s.upload_blocks.push(UploadBlock { start: 0x6000, len: 256, copy: None });
         s.part = 2;
@@ -21412,6 +21521,7 @@ mod tests {
         assert_eq!((s.own_cache_key, s.own_table_cache[&(0xbeef, 0, 1)].place), ((5, 0, 0, 0, 0), (0xbeef, 64, 8)));
         assert_eq!(s.fed_srv_pad_cache[&(0x1004, 4, 16)], 0x2100);
         assert!(s.kept_list == 5 && s.kept_ptrs.contains(&0x1234) && s.noted_pipelines.contains(&0x1234));
+        assert!(s.held_copies_list == 5 && s.held_copies.contains(&0x5678));
         assert!(s.in_upload_block(0x6010));
         assert_eq!(s.part, 2);
         // But not what its input buffers were recorded from: the title's are
@@ -21421,6 +21531,7 @@ mod tests {
         s.dynamic.clear();
         s.clear();
         assert_eq!((s.host_pipeline, s.inherited), (0, 0));
+        assert!(s.held_copies_list == 0 && s.held_copies.is_empty());
         assert!(s.byte_views.is_empty() && s.upload_blocks.is_empty() && !s.dirty_targets);
     }
 

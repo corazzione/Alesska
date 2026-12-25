@@ -1913,6 +1913,13 @@ impl Taken {
         }
     }
 
+    /// Whether this taken view lives in the per-frame `Framed` set rather than
+    /// a kept table/fallback entry.
+    #[inline]
+    pub(crate) fn is_framed(&self) -> bool {
+        matches!(self.shows, Shows::Framed(_))
+    }
+
     /// Its resolved copy, if it has one.
     pub(crate) fn answer(&self) -> Option<Answer<'_>> {
         fn r((copy, at, len): &Resolved) -> (&Arc<crate::shadow::Shadow>, u64, u64) {
@@ -2633,39 +2640,43 @@ fn is_other(view: &View) -> bool {
 /// `make` made now.
 fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     let key = u64::from(generation) << 32 | u64::from(i);
-    let framed = with_mine(|m| {
-        m.begin();
-        let address = super::placed_address(i, generation)?;
-        if !within(&m.heap, address, address + 1) {
-            return None;
-        }
-        let heap = heap()?;
-        if let Some(f) = m.fallback.get(&key)
-            && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
-        {
-            count(N::FallbackFound);
-            return Some(Got::Staged(Taken::framed(Arc::as_ptr(f), Found::Fallback, false)));
-        }
-        if !make {
-            return Some(Got::Gone);
-        }
-        // Made again in another slot if a change met it (the old one stays
-        // its set's until the set goes).
-        let view = view_at(i, generation)?;
-        let range = range(&view).filter(|r| within(&m.heap, r.0, r.1))?;
-        if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
-            return None;
-        }
-        Some(match m.frame(heap, view, range) {
-            Ok((framed, _)) => {
-                count(N::FallbackMade);
-                let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
-                m.fallback.insert(key, framed);
-                Got::Staged(taken)
+    let framed = if generation >> KIND_SHIFT == PLACED {
+        with_mine(|m| {
+            m.begin();
+            let address = super::placed_address(i, generation)?;
+            if !within(&m.heap, address, address + 1) {
+                return None;
             }
-            Err(got) => got,
+            let heap = heap()?;
+            if let Some(f) = m.fallback.get(&key)
+                && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
+            {
+                count(N::FallbackFound);
+                return Some(Got::Staged(Taken::framed(Arc::as_ptr(f), Found::Fallback, false)));
+            }
+            if !make {
+                return Some(Got::Gone);
+            }
+            // Made again in another slot if a change met it (the old one stays
+            // its set's until the set goes).
+            let view = view_at(i, generation)?;
+            let range = range(&view).filter(|r| within(&m.heap, r.0, r.1))?;
+            if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
+                return None;
+            }
+            Some(match m.frame(heap, view, range) {
+                Ok((framed, _)) => {
+                    count(N::FallbackMade);
+                    let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
+                    m.fallback.insert(key, framed);
+                    Got::Staged(taken)
+                }
+                Err(got) => got,
+            })
         })
-    });
+    } else {
+        None
+    };
     if let Some(got) = framed {
         return got;
     }
