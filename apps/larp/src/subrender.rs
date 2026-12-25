@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn lpt_mode_and_hoist_dep_parsing_defaults_and_opt_out() {
-        assert_eq!(parse_lpt_mode(None), LptMode::Dynamic);
+        assert_eq!(parse_lpt_mode(None), LptMode::All);
         assert_eq!(parse_lpt_mode(Some("dynamic")), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("dyn")), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("auto")), LptMode::Dynamic);
@@ -356,9 +356,9 @@ mod tests {
         assert_eq!(parse_lpt_mode(Some("top6")), LptMode::TopN(6));
         assert_eq!(parse_lpt_mode(Some("10")), LptMode::TopN(10));
         assert_eq!(parse_lpt_mode(Some("99")), LptMode::TopN(32));
-        assert_eq!(parse_lpt_mode(Some("garbage")), LptMode::Dynamic);
+        assert_eq!(parse_lpt_mode(Some("garbage")), LptMode::All);
 
-        assert_eq!(parse_hoist_dep_mode(None), (true, 6, "cap6"));
+        assert_eq!(parse_hoist_dep_mode(None), (true, 128, "ready"));
         assert_eq!(parse_hoist_dep_mode(Some("cap6")), (true, 6, "cap6"));
         assert_eq!(parse_hoist_dep_mode(Some("cap5")), (true, 5, "cap5"));
         assert_eq!(parse_hoist_dep_mode(Some("cap7")), (true, 7, "cap7"));
@@ -3756,7 +3756,7 @@ enum LptMode {
 
 fn parse_lpt_mode(val: Option<&str>) -> LptMode {
     let Some(val) = val else {
-        return LptMode::Dynamic;
+        return LptMode::All;
     };
     let s = val.trim().to_ascii_lowercase();
     match s.as_str() {
@@ -3768,7 +3768,7 @@ fn parse_lpt_mode(val: Option<&str>) -> LptMode {
         _ => match s.parse::<usize>() {
             Ok(0) => LptMode::Off,
             Ok(n) => LptMode::TopN(n.min(32)),
-            Err(_) => LptMode::Dynamic,
+            Err(_) => LptMode::All,
         },
     }
 }
@@ -3780,19 +3780,20 @@ fn lpt_mode() -> LptMode {
 
 /// Parses `LARP_LPT_HOIST_DEP`:
 /// - `"0"` / `"off"` -> never hoist `dep_sem != 0` phases
-/// - `"cap5"` / `"cap6"` (default) / `"cap7"` -> hoist ready `dep_sem != 0`
+/// - `"cap5"` / `"cap6"` / `"cap7"` -> hoist ready `dep_sem != 0`
 ///   phases up to the hoist cap (further bounded by `workers - 2` so at least
 ///   2 workers always drain strict FIFO)
-/// - `"ready"` -> hoist all ready (`sem_val < 0`) `dep_sem != 0` phases up to
-///   the worker room bound
+/// - `"ready"` (default) -> hoist all ready (`sem_val < 0`) `dep_sem != 0`
+///   phases up to the worker room bound
 fn parse_hoist_dep_mode(val: Option<&str>) -> (bool, usize, &'static str) {
-    let s = val.unwrap_or("cap6").trim().to_ascii_lowercase();
+    let s = val.unwrap_or("ready").trim().to_ascii_lowercase();
     match s.as_str() {
         "0" | "off" | "false" | "no" => (false, 128, "off"),
         "cap5" => (true, 5, "cap5"),
+        "cap6" => (true, 6, "cap6"),
         "cap7" => (true, 7, "cap7"),
         "ready" => (true, 128, "ready"),
-        _ => (true, 6, "cap6"),
+        _ => (true, 128, "ready"),
     }
 }
 
