@@ -5486,6 +5486,105 @@ fn at_slice<T>(w: &[u64], from: usize, count: usize) -> &[T] {
     unsafe { std::slice::from_raw_parts(w[from..].as_ptr().cast::<T>(), count) }
 }
 
+/// Opt-in per-opcode cycle & count profiler for thin list translation (`LARP_THIN_OP_PROF=1`).
+/// Zero `rdtsc` / atomic overhead when disabled (one cached `OnceLock<bool>` load per chunk).
+const OP_PROF_NAMES: [&str; 12] = [
+    "SET_PIPELINE",
+    "TABLE",
+    "ROOT_VIEW",
+    "CONSTANTS",
+    "DRAW_INDEXED",
+    "DRAW",
+    "DISPATCH",
+    "EXEC_INDIRECT",
+    "UPLOAD",
+    "RUN_OTHER",
+    "CALL_CLOSE",
+    "CALL_OTHER",
+];
+static OP_PROF_COUNT: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static OP_PROF_CYCLES: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static OP_PROF_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static OP_PROF_ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+
+fn thin_op_prof_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| opt_in_flag(std::env::var("LARP_THIN_OP_PROF").ok().as_deref()))
+}
+
+#[inline(always)]
+fn op_prof_rdtsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: RDTSC is always available on x86-64 hosts supported by Alesska.
+    unsafe { core::arch::x86_64::_rdtsc() }
+    #[cfg(not(target_arch = "x86_64"))]
+    0
+}
+
+#[inline(always)]
+fn op_prof_bucket(op: u64) -> usize {
+    match op {
+        plain_op::SET_PIPELINE => 0,
+        TABLE => 1,
+        ROOT_VIEW | plain_op::GRAPHICS_VIEW | plain_op::COMPUTE_VIEW => 2,
+        plain_op::GRAPHICS_CONSTANT
+        | plain_op::COMPUTE_CONSTANT
+        | GRAPHICS_CONSTANTS
+        | COMPUTE_CONSTANTS => 3,
+        plain_op::DRAW_INDEXED => 4,
+        plain_op::DRAW => 5,
+        plain_op::DISPATCH | plain_op::DISPATCH_X | plain_op::DISPATCH_MESH | plain_op::DISPATCH_MESH_X => 6,
+        plain_op::EXECUTE_INDIRECT => 7,
+        UPLOAD => 8,
+        CLOSE => 10,
+        _ => 9,
+    }
+}
+
+fn op_prof_maybe_flush() {
+    let origin = OP_PROF_ORIGIN.get_or_init(std::time::Instant::now);
+    let now_ms = origin.elapsed().as_millis() as u64;
+    let last = OP_PROF_LAST_LOG_MS.load(Relaxed);
+    if now_ms.saturating_sub(last) < 5_000 {
+        return;
+    }
+    if OP_PROF_LAST_LOG_MS.compare_exchange(last, now_ms, AcqRel, Relaxed).is_err() {
+        return;
+    }
+    let mut rows: Vec<(&'static str, u64, u64)> = Vec::with_capacity(12);
+    let mut total_cyc = 0u64;
+    let mut total_cnt = 0u64;
+    for i in 0..12 {
+        let cyc = OP_PROF_CYCLES[i].swap(0, Relaxed);
+        let cnt = OP_PROF_COUNT[i].swap(0, Relaxed);
+        if cnt > 0 || cyc > 0 {
+            total_cyc = total_cyc.saturating_add(cyc);
+            total_cnt = total_cnt.saturating_add(cnt);
+            rows.push((OP_PROF_NAMES[i], cnt, cyc));
+        }
+    }
+    if total_cnt == 0 {
+        return;
+    }
+    rows.sort_by(|a, b| b.2.cmp(&a.2));
+    let mut parts = String::new();
+    for (name, cnt, cyc) in rows {
+        let pct = 100.0 * cyc as f64 / total_cyc.max(1) as f64;
+        let avg = cyc / cnt.max(1);
+        if !parts.is_empty() {
+            parts.push(' ');
+        }
+        use std::fmt::Write;
+        let _ = write!(parts, "{name}={pct:.1}%(n={cnt},cyc/op={avg})");
+    }
+    tracing::info!(
+        "THIN_OP_PROF (5s): total_Mcyc={:.1} calls={} [{}]",
+        total_cyc as f64 / 1e6,
+        total_cnt,
+        parts
+    );
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
@@ -5493,17 +5592,52 @@ fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
     let mut progress = Progress { calls: 0, skip: recording.abandoned.load(Acquire), counts: ChunkCounts::default() };
     let mut commands = commands(stream);
     let mut closed = false;
+    let prof = thin_op_prof_on();
     let outer = recording.called.as_ref().map(|called| TRANSLATING.replace(Some(called.clone())));
     // SAFETY: `list` is always a non-thin back `List` owned exclusively by
     // this translator. The borrow ends with each run of calls, before a call
     // that takes the list itself and so makes its own.
-    while let Some((op, w)) = translate_run(unsafe { super::recording(list) }, &mut commands, recording, &mut progress) {
-        closed |= translate_call(list, op, w, recording);
+    if !prof {
+        while let Some((op, w)) = translate_run(unsafe { super::recording(list) }, &mut commands, recording, &mut progress) {
+            closed |= translate_call(list, op, w, recording);
+        }
+    } else {
+        while let Some((op, w)) = translate_run_prof(unsafe { super::recording(list) }, &mut commands, recording, &mut progress) {
+            let bucket = if op == CLOSE { 10 } else { 11 };
+            let t0 = op_prof_rdtsc();
+            closed |= translate_call(list, op, w, recording);
+            let dt = op_prof_rdtsc().saturating_sub(t0);
+            OP_PROF_COUNT[bucket].fetch_add(1, Relaxed);
+            OP_PROF_CYCLES[bucket].fetch_add(dt, Relaxed);
+        }
+        op_prof_maybe_flush();
     }
     if let Some(outer) = outer {
         TRANSLATING.set(outer);
     }
     (progress.calls, closed)
+}
+
+#[inline(never)]
+fn translate_run_prof<'a>(
+    back: &mut Recorded,
+    commands: &mut impl Iterator<Item = (u64, &'a [u64])>,
+    recording: &Recording,
+    progress: &mut Progress,
+) -> Option<(u64, &'a [u64])> {
+    while let Some((op, w)) = commands.next() {
+        let bucket = op_prof_bucket(op);
+        let mut one = std::iter::once((op, w));
+        let t0 = op_prof_rdtsc();
+        let ret = translate_run(back, &mut one, recording, progress);
+        let dt = op_prof_rdtsc().saturating_sub(t0);
+        if ret.is_some() {
+            return ret;
+        }
+        OP_PROF_COUNT[bucket].fetch_add(1, Relaxed);
+        OP_PROF_CYCLES[bucket].fetch_add(dt, Relaxed);
+    }
+    None
 }
 
 /// What [`translate`] keeps over a chunk.
