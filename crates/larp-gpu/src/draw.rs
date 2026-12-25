@@ -318,9 +318,20 @@ mod bind_prof {
         "multi_tbl",
         "own_built",
     ];
+    const BL_BUCKETS: usize = 6;
+    const BL_NAMES: [&str; BL_BUCKETS] = [
+        "bl_carry",
+        "bl_fed",
+        "bl_const",
+        "bl_memo",
+        "bl_quick",
+        "bl_take",
+    ];
     static TL_COUNT: [AtomicU64; TL_BUCKETS] = [const { AtomicU64::new(0) }; TL_BUCKETS];
     static TL_CYCLES: [AtomicU64; TL_BUCKETS] = [const { AtomicU64::new(0) }; TL_BUCKETS];
     static TL_EV: [AtomicU64; TL_EV_COUNT] = [const { AtomicU64::new(0) }; TL_EV_COUNT];
+    static BL_COUNT: [AtomicU64; BL_BUCKETS] = [const { AtomicU64::new(0) }; BL_BUCKETS];
+    static BL_CYCLES: [AtomicU64; BL_BUCKETS] = [const { AtomicU64::new(0) }; BL_BUCKETS];
     static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
     static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
 
@@ -370,6 +381,16 @@ mod bind_prof {
             return;
         }
         TL_EV[idx].fetch_add(1, Relaxed);
+    }
+
+    #[inline(always)]
+    pub(super) fn note_bl(prof: bool, bucket: usize, t0: u64) {
+        if !prof {
+            return;
+        }
+        let dt = rdtsc().saturating_sub(t0);
+        BL_COUNT[bucket].fetch_add(1, Relaxed);
+        BL_CYCLES[bucket].fetch_add(dt, Relaxed);
     }
 
     pub(super) struct TlSpan(bool, usize, u64);
@@ -505,6 +526,30 @@ mod bind_prof {
                 TL_EV_NAMES[6], ev[6],
                 TL_EV_NAMES[7], ev[7],
             );
+        }
+        let mut bl_rows: Vec<(&'static str, u64, u64)> = Vec::with_capacity(BL_BUCKETS);
+        let mut bl_cyc = 0u64;
+        for i in 0..BL_BUCKETS {
+            let cyc = BL_CYCLES[i].swap(0, Relaxed);
+            let cnt = BL_COUNT[i].swap(0, Relaxed);
+            if cnt > 0 || cyc > 0 {
+                bl_cyc = bl_cyc.saturating_add(cyc);
+                bl_rows.push((BL_NAMES[i], cnt, cyc));
+            }
+        }
+        if bl_cyc > 0 {
+            bl_rows.sort_by(|a, b| b.2.cmp(&a.2));
+            let mut parts = String::new();
+            for (name, cnt, cyc) in bl_rows {
+                let pct = 100.0 * cyc as f64 / bl_cyc.max(1) as f64;
+                let avg = cyc / cnt.max(1);
+                if !parts.is_empty() {
+                    parts.push(' ');
+                }
+                use std::fmt::Write;
+                let _ = write!(parts, "{name}={pct:.1}%(n={cnt},cyc/op={avg})");
+            }
+            tracing::info!("BL_PROF (5s): total_Mcyc={:.1} [{}]", bl_cyc as f64 / 1e6, parts);
         }
     }
 }
@@ -14944,6 +14989,7 @@ impl State {
             bind_prof::inc_tl_ev(prof, if from_before { 3 } else { 4 });
             let t_bl = if prof { bind_prof::rdtsc() } else { 0 };
             for i in 0..built.entries.len() {
+                let t_iter = if prof { bind_prof::rdtsc() } else { 0 };
                 #[cfg(target_arch = "x86_64")]
                 if prefetch {
                     self.staged_memo.prefetch_ahead(&snapshot.entries, i);
@@ -14979,6 +15025,7 @@ impl State {
                             built.bytes.push(k);
                         }
                         carried += 1;
+                        bind_prof::note_bl(prof, 0, t_iter);
                         continue;
                     }
                     // A single slot of the list's own with a view of the
@@ -14997,6 +15044,7 @@ impl State {
                 let entry = match fed.word(list, host, &mut self.fed_held, input.bytes) {
                     Some(word) => {
                         built.bytes.push(k);
+                        bind_prof::note_bl(prof, 1, t_iter);
                         Entry { shift: 0, word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, input.decoded)?,
@@ -15530,10 +15578,13 @@ impl State {
         }
         // Fast path for inline constant buffer descriptors: handle directly
         // without constructing a 128-byte `View::Constant` or touching `stage`.
+        let prof = bind_prof::enabled();
+        let t_le = if prof { bind_prof::rdtsc() } else { 0 };
         if let Some(DecodedRecord::Constant(address, size)) = decoded {
             let constants = |word: u32| Some(Entry { shift: 0, word, owed: false, lasts: Lasts::List, own: Own::Place });
             if let Some(word) = kept_as(Own::Place) {
                 count(constant_kind);
+                bind_prof::note_bl(prof, 2, t_le);
                 return constants(word);
             }
             if address == 0 || size == 0 {
@@ -15541,9 +15592,10 @@ impl State {
                 count(constant_kind);
                 #[cfg(feature = "diagnostics")]
                 drawstat::add(drawstat::CONSTANTS_NULL, 1);
+                bind_prof::note_bl(prof, 2, t_le);
                 return constants(index);
             }
-            return match table_constants(list, host, &mut self.memo, &mut self.fed_held, address, size) {
+            let out = match table_constants(list, host, &mut self.memo, &mut self.fed_held, address, size) {
                 Err(UploadUnavailable) => Entry::unavailable(read, host.title_null()),
                 Ok(Some(Constants::InHeap(units))) => {
                     count(constant_kind);
@@ -15568,6 +15620,8 @@ impl State {
                     Some(Entry { shift: 0, word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
                 }
             };
+            bind_prof::note_bl(prof, 2, t_le);
+            return out;
         }
         let record = match decoded {
             Some(DecodedRecord::Staged(r)) => Some(r),
@@ -15588,6 +15642,7 @@ impl State {
             count(staged_kind);
             as_constants();
             let lasts = ready.unwrap_or(if e.texture() { Lasts::Textures } else { Lasts::Buffers });
+            bind_prof::note_bl(prof, 3, t_le);
             return Some(Entry { shift: e.bias() as u8, word: e.slot, owed: ready.is_none(), lasts, own: Own::None });
         }
         // What follows a view's slot: its memory made readable if the stage
@@ -15633,6 +15688,7 @@ impl State {
                         count(staged_kind);
                         as_constants();
                         let lasts = ready.unwrap_or(if q.texture { Lasts::Textures } else { Lasts::Buffers });
+                        bind_prof::note_bl(prof, 4, t_le);
                         return Some(Entry { shift: q.shift, word: q.index, owed: ready.is_none(), lasts, own: Own::None });
                     }
                     stage::ProbeOrTake::Fast(fast) => {
@@ -15730,6 +15786,7 @@ impl State {
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(if texture { Lasts::Textures } else { Lasts::Buffers });
+                    bind_prof::note_bl(prof, 5, t_le);
                     return Some(Entry { shift: fast.shift, word: index, owed: ready.is_none(), lasts, own: Own::None });
                 }
                 None
@@ -15742,7 +15799,9 @@ impl State {
                 view
             }
         };
-        self.list_entry_non_staged(list, host, heap_key, kind, read, kept, view)
+        let out = self.list_entry_non_staged(list, host, heap_key, kind, read, kept, view);
+        bind_prof::note_bl(prof, 5, t_le);
+        out
     }
 
     #[cold]
