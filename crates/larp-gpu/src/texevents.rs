@@ -2019,7 +2019,7 @@ fn texture_threads(logical: usize, setting: Option<&str>) -> usize {
     setting
         .and_then(|s| s.trim().parse().ok())
         .filter(|n| (1..=8).contains(n))
-        .unwrap_or_else(|| crate::mips::pool_workers(logical))
+        .unwrap_or_else(|| if logical >= 20 { 6 } else { crate::mips::pool_workers(logical) })
 }
 
 fn shard_index(address: u64, count: usize) -> usize {
@@ -7136,7 +7136,7 @@ mod registry_tests {
         // <=16 logical threads keep two readers (`mips::pool_workers`).
         assert_eq!(texture_threads(16, None), 2);
         assert_eq!(texture_threads(18, None), 3);
-        assert_eq!(texture_threads(24, None), 4);
+        assert_eq!(texture_threads(24, None), 6);
         assert_eq!(texture_threads(12, Some(" 1 ")), 1);
         assert_eq!(texture_threads(12, Some("8")), 8);
         for invalid in ["0", "9", "bogus"] {

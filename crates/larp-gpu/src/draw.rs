@@ -12411,12 +12411,14 @@ impl State {
             && !crate::regions::in_execute_read(address as usize, size as usize)
     }
 
-    /// Opt-in (`LARP_CBV_SCRATCH_REUSE=1`) until route benchmarks and the
-    /// visual gate confirm cross-epoch CBV scratch revalidation.
+    /// Default ON (verified in Wave 2 A/B); set `LARP_CBV_SCRATCH_REUSE=0` to disable.
     fn cbv_scratch_reuse_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            let on = std::env::var("LARP_CBV_SCRATCH_REUSE").is_ok_and(|v| v.trim() == "1");
+            let on = !matches!(
+                std::env::var("LARP_CBV_SCRATCH_REUSE").ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+                Some("0" | "off" | "false" | "no")
+            );
             tracing::info!(on, "perf: revalidate deferred CBV scratch across indirect epochs (LARP_CBV_SCRATCH_REUSE)");
             on
         })

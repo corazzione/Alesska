@@ -1351,8 +1351,8 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
     let div4_on = env_default_on("LARP_DIV4_PATCH");
     let tanf_on = env_default_on("LARP_FAST_TANF");
     let scan_on = env_default_on("LARP_FAST_SCAN_4DA9EC0");
-    let rt_prefetch_on = env_opt_in("LARP_RT_COLLECTOR_PREFETCH");
-    let priority_scan_on = env_opt_in("LARP_FAST_SCAN_4D9D9F0");
+    let rt_prefetch_on = env_default_on("LARP_RT_COLLECTOR_PREFETCH");
+    let priority_scan_on = env_default_on("LARP_FAST_SCAN_4D9D9F0");
     PSO_CACHE_VERIFY.store(pso_verify, Ordering::Release);
     tracing::info!(
         LARP_PSO_CACHE = u8::from(pso_on),
@@ -1361,14 +1361,17 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
         LARP_DIV4_PATCH = u8::from(div4_on),
         LARP_FAST_TANF = u8::from(tanf_on),
         LARP_FAST_SCAN_4DA9EC0 = u8::from(scan_on),
+        LARP_RT_COLLECTOR_PREFETCH = u8::from(rt_prefetch_on),
         LARP_FAST_SCAN_4D9D9F0 = u8::from(priority_scan_on),
-        "larp::title_opt: LARP_PSO_CACHE={} LARP_PSO_CACHE_VERIFY={} LARP_CAS_TO_LOCK_ADD={} LARP_DIV4_PATCH={} LARP_FAST_TANF={} LARP_FAST_SCAN_4DA9EC0={}",
+        "larp::title_opt: LARP_PSO_CACHE={} LARP_PSO_CACHE_VERIFY={} LARP_CAS_TO_LOCK_ADD={} LARP_DIV4_PATCH={} LARP_FAST_TANF={} LARP_FAST_SCAN_4DA9EC0={} LARP_RT_COLLECTOR_PREFETCH={} LARP_FAST_SCAN_4D9D9F0={}",
         u8::from(pso_on),
         u8::from(pso_verify),
         u8::from(cas_on),
         u8::from(div4_on),
         u8::from(tanf_on),
         u8::from(scan_on),
+        u8::from(rt_prefetch_on),
+        u8::from(priority_scan_on),
     );
     if !(pso_on || cas_on || div4_on || tanf_on || scan_on || rt_prefetch_on || priority_scan_on) {
         return;

@@ -5397,7 +5397,7 @@ unsafe fn read_tls_base() -> usize {
 fn light_sync_reset(wait_for_a1: bool) -> u64 {
     static TARGETED: OnceLock<bool> = OnceLock::new();
     let targeted = *TARGETED.get_or_init(|| {
-        let on = default_off(std::env::var("LARP_SUBRENDER_TARGETED_WAKE").ok().as_deref());
+        let on = default_on(std::env::var("LARP_SUBRENDER_TARGETED_WAKE").ok().as_deref());
         tracing::info!(on, "subrender: targeted split wakes (LARP_SUBRENDER_TARGETED_WAKE)");
         on
     });
@@ -5407,7 +5407,7 @@ fn light_sync_reset(wait_for_a1: bool) -> u64 {
 fn light_sync_reset_with(wait_for_a1: bool, targeted: bool) -> u64 {
     static LATE: OnceLock<bool> = OnceLock::new();
     let measure = *LATE.get_or_init(|| {
-        let on = default_off(std::env::var("LARP_SUBRENDER_LATE_PRODUCER").ok().as_deref());
+        let on = default_on(std::env::var("LARP_SUBRENDER_LATE_PRODUCER").ok().as_deref());
         tracing::info!(on, "subrender: rank repeatedly late split producers (LARP_SUBRENDER_LATE_PRODUCER)");
         on
     });

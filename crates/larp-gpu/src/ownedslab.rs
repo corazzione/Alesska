@@ -610,7 +610,10 @@ fn reuse_enabled() -> bool {
 fn bins_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_COPY_SLAB_BINS").is_ok_and(|v| v.trim() == "1");
+        let on = !matches!(
+            std::env::var("LARP_COPY_SLAB_BINS").ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        );
         tracing::info!(on, "perf: bin bump copy slabs by producer and size (LARP_COPY_SLAB_BINS)");
         on
     })

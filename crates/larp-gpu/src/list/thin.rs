@@ -970,15 +970,19 @@ const SPINNERS_MOST: usize = 2;
 
 /// `LARP_THIN_SPIN_US`: the longest a translator (after a list that still
 /// records) or a submitter (before a list about to end) watches for the next
-/// step before it sleeps. Off by default: it trades processor time for wakes,
-/// which only a run on the machine can price.
+/// step before it sleeps. Defaults to 150 us on Wave 2 A/B; set `0` or `off`
+/// to disable.
 fn spin_us() -> u32 {
     static US: OnceLock<u32> = OnceLock::new();
     *US.get_or_init(|| spin_us_from(std::env::var("LARP_THIN_SPIN_US").ok().as_deref()))
 }
 
 fn spin_us_from(asked: Option<&str>) -> u32 {
-    asked.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(200)
+    match asked.map(str::trim) {
+        None | Some("") => 150,
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => 0,
+        Some(v) => v.parse::<u32>().unwrap_or(150).min(200),
+    }
 }
 
 /// One thread's spin before it sleeps, sized by whether the last ones paid:
@@ -6180,11 +6184,11 @@ mod scheduler_tests {
     fn translator_pool_and_streaming_boosts_follow_worker_affinity() {
         // frame threads, physical frame cores, background, available, fast, logical, workers, boost-only, active
         for (frame, physical, background, available, fast, budget, workers, boost_only, active) in [
-            (8, 8, 16, 24, false, 24, 12, 11, 12),
+            (8, 8, 16, 24, false, 24, 12, 10, 11),
             (8, 8, 16, 24, true, 8, 3, 2, 3),
             (8, 8, 16, 12, false, 12, 6, 4, 5),
-            (12, 6, 8, 20, false, 20, 10, 9, 10),
-            (16, 8, 8, 24, false, 24, 12, 11, 12),
+            (12, 6, 8, 20, false, 20, 10, 8, 9),
+            (16, 8, 8, 24, false, 24, 12, 10, 11),
             (8, 4, 0, 8, false, 8, 2, 1, 2),
             (12, 6, 0, 12, false, 12, 6, 4, 5),
             (16, 8, 0, 16, false, 16, 8, 6, 7),
@@ -7558,8 +7562,11 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn spin_is_off_unless_asked_for_and_bounded() {
-        for asked in [None, Some(""), Some("0"), Some("off"), Some("-5")] {
+    fn spin_defaults_on_and_is_bounded() {
+        for asked in [None, Some(""), Some("-5")] {
+            assert_eq!(spin_us_from(asked), 150);
+        }
+        for asked in [Some("0"), Some("off"), Some("FALSE"), Some("no")] {
             assert_eq!(spin_us_from(asked), 0);
         }
         assert_eq!(spin_us_from(Some(" 50 ")), 50);
