@@ -8371,7 +8371,10 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
 /// `LARP_SUBRENDER_WORKERS` asks for, else [`default_workers`] for the
 /// effective title/frame processor pool.
 fn asked(most: usize) -> Option<usize> {
-    let logical = larp_hle::modules::placement::effective_frame_threads();
+    let mut logical = larp_hle::modules::placement::effective_frame_threads();
+    if larp_hle::modules::placement::ccd_split_active() && logical >= 12 {
+        logical = logical.max(16);
+    }
     resolve_workers(std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
 }
 

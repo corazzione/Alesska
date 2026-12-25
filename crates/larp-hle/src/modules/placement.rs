@@ -545,6 +545,7 @@ fn current_thread() -> *mut c_void {
 enum AudioCores {
     Fast,
     Primary,
+    Layer,
     All,
 }
 
@@ -552,6 +553,7 @@ impl AudioCores {
     fn parse(value: Option<&str>) -> Self {
         match value.map(str::trim) {
             Some("primary") => Self::Primary,
+            Some("layer") => Self::Layer,
             Some("all") => Self::All,
             _ => Self::Fast,
         }
@@ -566,12 +568,13 @@ impl AudioCores {
         match self {
             Self::Fast => selected.bound,
             Self::Primary => selected.primary.or(selected.bound),
+            Self::Layer => selected.layer.or(selected.bound),
             Self::All => None,
         }
     }
 
     fn overrides_title(self, mode: Mode) -> bool {
-        self == Self::Primary && mode != Mode::Title
+        matches!(self, Self::Primary | Self::Layer) && mode != Mode::Title
     }
 }
 
@@ -978,6 +981,11 @@ pub fn effective_frame_threads() -> usize {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
 }
 
+/// True when symmetric dual-CCD split pins title threads to one CCD and layer threads to another.
+pub fn ccd_split_active() -> bool {
+    placement().layer.is_some()
+}
+
 /// Caps title thread priority requests on 6-core/12-thread and smaller CPUs
 /// (`LARP_TITLE_PRIORITY_MAX`, default `1` = `THREAD_PRIORITY_ABOVE_NORMAL` on
 /// <=12 logical processors, unclamped on larger CPUs; MiniXS #501).
@@ -1097,8 +1105,12 @@ fn set_thread_priority(
     }
     if priority == THREAD_PRIORITY_TIME_CRITICAL {
         let eco_qos_disabled = disable_thread_power_throttling(thread);
-        if AudioCores::get().overrides_title(mode()) {
-            bind_audio(thread, AudioCores::Primary);
+        let audio_policy = AudioCores::get();
+        if audio_policy.overrides_title(mode()) {
+            bind_audio(thread, audio_policy);
+            // SAFETY: valid host thread handle accepted by SetThreadPriority above.
+            let tid = unsafe { GetThreadId(thread) };
+            tracing::info!(tid, ?audio_policy, "audio: rebound time-critical title thread");
         }
         static LOGGED: OnceLock<()> = OnceLock::new();
         LOGGED.get_or_init(|| {
@@ -1284,6 +1296,7 @@ pub(crate) mod tests {
             assert_eq!(AudioCores::parse(value), AudioCores::Fast);
         }
         assert_eq!(AudioCores::parse(Some(" primary ")), AudioCores::Primary);
+        assert_eq!(AudioCores::parse(Some(" layer ")), AudioCores::Layer);
         assert_eq!(AudioCores::parse(Some("all")), AudioCores::All);
     }
 
@@ -1299,7 +1312,13 @@ pub(crate) mod tests {
     fn primary_audio_preserves_translated_title_masks() {
         assert!(!AudioCores::Primary.overrides_title(Mode::Title));
         assert!(AudioCores::Primary.overrides_title(Mode::Fast));
+        assert!(!AudioCores::Layer.overrides_title(Mode::Title));
+        assert!(AudioCores::Layer.overrides_title(Mode::Fast));
         assert!(!AudioCores::All.overrides_title(Mode::Fast));
+        let split = super::Placement { bound: Some(0x0fff), layer: Some(0xfff000), primary: Some(0x0555), physical: 6 };
+        let single = super::Placement { bound: Some(0x0fff), layer: None, primary: Some(0x0555), physical: 6 };
+        assert_eq!(AudioCores::Layer.mask(split), Some(0xfff000));
+        assert_eq!(AudioCores::Layer.mask(single), Some(0x0fff));
     }
 
     #[test]
