@@ -334,8 +334,8 @@ fn sample_thread_pcs(stage: &str, frame: u64, tid: u32, prio: i32, start: usize,
         if h.is_null() {
             return;
         }
-        let mut rips = Vec::with_capacity(200);
-        for _ in 0..200 {
+        let mut rips = Vec::with_capacity(150);
+        for _ in 0..150 {
             std::thread::sleep(std::time::Duration::from_millis(2));
             if SuspendThread(h) == u32::MAX {
                 continue;
@@ -472,24 +472,34 @@ pub(crate) fn thread_prof_line() {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         use std::sync::Mutex;
-        use std::sync::atomic::AtomicU8;
+        use std::sync::atomic::{AtomicU8, AtomicUsize};
         use windows_sys::Win32::System::Threading::GetCurrentThreadId;
         if !thread_prof_enabled() {
             return;
         }
-        static PREV: Mutex<Option<(Instant, Vec<(u32, u64)>)>> = Mutex::new(None);
+        static PREV: Mutex<Option<(Instant, u64, Vec<(u32, u64)>)>> = Mutex::new(None);
+        static GAMEPLAY_WINS: AtomicUsize = AtomicUsize::new(0);
         static PC_STAGE: AtomicU8 = AtomicU8::new(0);
         let now = Instant::now();
+        let cur_frame = crate::frame::current();
         let cur = snapshot_process_threads();
         let mut guard = PREV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some((prev_at, prev)) = guard.replace((now, cur.clone())) else {
+        let Some((prev_at, prev_frame, prev)) = guard.replace((now, cur_frame, cur.clone())) else {
             return;
         };
         drop(guard);
-        let wall = now.duration_since(prev_at).as_secs_f64() * 1e7;
+        let elapsed_s = now.duration_since(prev_at).as_secs_f64();
+        let wall = elapsed_s * 1e7;
         if wall <= 0.0 {
             return;
         }
+        let delta_frames = cur_frame.saturating_sub(prev_frame);
+        let win_fps = if elapsed_s > 0.0 { delta_frames as f64 / elapsed_s } else { 0.0 };
+        let gwin = if win_fps > 3.0 && win_fps < 120.0 && delta_frames >= 20 {
+            GAMEPLAY_WINS.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            GAMEPLAY_WINS.load(Ordering::Relaxed)
+        };
         let mut deltas: Vec<(u32, f64)> = cur
             .iter()
             .filter_map(|&(tid, t)| {
@@ -503,9 +513,8 @@ pub(crate) fn thread_prof_line() {
         if deltas.is_empty() {
             return;
         }
-        let cur_frame = crate::frame::current();
         let caller_tid = unsafe { GetCurrentThreadId() };
-        let mut pc_targets: Vec<(u32, i32, usize, String)> = Vec::with_capacity(3);
+        let mut pc_targets: Vec<(u32, i32, usize, String)> = Vec::with_capacity(5);
         let mut picked_list = false;
         let mut out = String::new();
         for (i, (tid, pct)) in deltas.into_iter().enumerate() {
@@ -513,12 +522,12 @@ pub(crate) fn thread_prof_line() {
                 out.push_str(" | ");
             }
             let (name, prio, start) = thread_label(tid);
-            if i < 2 {
+            if i < 4 {
                 if name.starts_with("larp-list-") {
                     picked_list = true;
                 }
                 pc_targets.push((tid, prio, start, name.clone()));
-            } else if !picked_list && name.starts_with("larp-list-") && pc_targets.len() < 3 {
+            } else if !picked_list && name.starts_with("larp-list-") && pc_targets.len() < 5 {
                 picked_list = true;
                 pc_targets.push((tid, prio, start, name.clone()));
             }
@@ -530,18 +539,20 @@ pub(crate) fn thread_prof_line() {
             }
         }
         tracing::info!(
-            "thread_prof ({:.1}s) frame={} caller_tid={}: {}",
-            now.duration_since(prev_at).as_secs_f64(),
+            "thread_prof ({:.1}s) frame={} gwin={} win_fps={:.1} caller_tid={}: {}",
+            elapsed_s,
             cur_frame,
+            gwin,
+            win_fps,
             caller_tid,
             out
         );
         if pc_prof_enabled() && !pc_targets.is_empty() {
-            let stage = if cur_frame >= 1000
+            let stage = if gwin >= 4
                 && PC_STAGE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok()
             {
                 Some("day")
-            } else if cur_frame >= 2200
+            } else if gwin >= 10
                 && PC_STAGE.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire).is_ok()
             {
                 Some("night")
