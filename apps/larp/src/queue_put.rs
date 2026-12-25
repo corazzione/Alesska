@@ -79,6 +79,9 @@ struct Bed {
 struct Beds([Bed; 256]);
 
 static BEDS: Beds = Beds([const { Bed { call: AtomicU32::new(0), in_it: AtomicU32::new(0) } }; 256]);
+/// Global count of threads currently inside or entering `Beds::sleep`,
+/// checked inline by the stub fast path before calling into Rust.
+static SLEEPING: AtomicU32 = AtomicU32::new(0);
 
 impl Beds {
     fn of(&self, counter: usize, place: u16) -> &Bed {
@@ -91,6 +94,7 @@ impl Beds {
     /// Sleeps until the place `mine` of `counter` is woken for, unless it is open already.
     /// `most` (ms) bounds it.
     fn sleep(&self, counter: &AtomicU16, mine: u16, most: u32) {
+        SLEEPING.fetch_add(1, Ordering::SeqCst);
         let bed = self.of(counter.as_ptr() as usize, mine);
         // In the bed before the counter is read again, both in the one order of `SeqCst`:
         // an opener either sees this thread in it or was seen by the read.
@@ -101,6 +105,7 @@ impl Beds {
             unsafe { WaitOnAddress(bed.call.as_ptr().cast(), (&raw const call).cast(), size_of::<u32>(), most) };
         }
         bed.in_it.fetch_sub(1, Ordering::SeqCst);
+        SLEEPING.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Wakes who waits for `place` of `counter`, just opened.
@@ -147,6 +152,13 @@ fn in_turn(mut open: impl FnMut() -> bool, mut pause: impl FnMut(Pause)) -> u32 
     turn
 }
 
+/// Slow wake path called by the inline stub only when `SLEEPING != 0` after opening `next`.
+extern "system" fn wake_after_open(counter: usize, next: u32) {
+    // SAFETY: `counter` points to the queue's live 16-bit open counter.
+    let counter = unsafe { &*(counter as *const AtomicU16) };
+    BEDS.wake(counter, next as u16);
+}
+
 /// In place of the put's wait: `counter` is the queue's second counter,
 /// `mine` the place before this thread's and `next` its own.
 extern "system" fn open_in_turn(counter: usize, mine: u32, next: u32) {
@@ -154,18 +166,21 @@ extern "system" fn open_in_turn(counter: usize, mine: u32, next: u32) {
     // title's own `cmpxchg word` there is atomic only so).
     let counter = unsafe { &*(counter as *const AtomicU16) };
     let (mine, next) = (mine as u16, next as u16);
-    let began = Instant::now();
+    let mut began: Option<Instant> = None;
     let turns = in_turn(
         || counter.compare_exchange(mine, next, Ordering::SeqCst, Ordering::SeqCst).is_ok(),
         |p| match p {
             Pause::Spin => std::hint::spin_loop(),
             Pause::Yield => std::thread::yield_now(),
-            Pause::Sleep => BEDS.sleep(counter, mine, BED_MS),
+            Pause::Sleep => {
+                began.get_or_insert_with(Instant::now);
+                BEDS.sleep(counter, mine, BED_MS);
+            }
         },
     );
     BEDS.wake(counter, next);
     if turns > SPINS + YIELDS {
-        let us = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        let us = began.map_or(0, |t| t.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
         let n = SLEPT.fetch_add(1, Ordering::Relaxed) + 1;
         let longest = LONGEST_US.fetch_max(us, Ordering::Relaxed).max(us);
         if n.is_power_of_two() {
@@ -179,17 +194,62 @@ extern "system" fn open_in_turn(counter: usize, mine: u32, next: u32) {
     }
 }
 
-/// The code called in place of the wait: [`open_in_turn`] with the counter,
-/// `di` and `dx`, then `eax` as the title's wait leaves it (`edi`). The put
-/// returns right after, so no other register it may change is needed.
+/// The code called in place of the wait: inline `lock cmpxchg` fast path
+/// (full x86-64 SeqCst barrier) checking `SLEEPING == 0` before returning,
+/// falling out to `wake_after_open` only if a waiter is asleep, or to
+/// `open_in_turn` on contention.
 fn stub() -> Vec<u8> {
-    let mut s = vec![
+    let mut s = Vec::with_capacity(96);
+    // Fast path: mov eax, edi; lock cmpxchg word ptr [rsi+14h], dx
+    s.extend_from_slice(&[
+        0x89, 0xF8, // mov eax, edi
+        0x66, 0xF0, 0x0F, 0xB1, 0x56, 0x14, // lock cmpxchg word ptr [rsi+14h], dx
+        0x75, 0x00, // jne contended (patched below)
+    ]);
+    let jne_contended_disp = s.len() - 1;
+    let jne_contended_next = s.len();
+
+    // mov rax, &SLEEPING; cmp dword ptr [rax], 0; jne wake_slow
+    s.extend_from_slice(&[0x48, 0xB8]);
+    s.extend_from_slice(&((&raw const SLEEPING) as u64).to_le_bytes());
+    s.extend_from_slice(&[
+        0x83, 0x38, 0x00, // cmp dword ptr [rax], 0
+        0x75, 0x00, // jne wake_slow (patched below)
+    ]);
+    let jne_wake_disp = s.len() - 1;
+    let jne_wake_next = s.len();
+
+    // Uncontended and no sleepers: restore eax=edi and return.
+    s.extend_from_slice(&[
+        0x89, 0xF8, // mov eax, edi
+        0xC3, // ret
+    ]);
+
+    // wake_slow: call wake_after_open(rsi+0x14, dx)
+    let wake_slow_at = s.len();
+    s.extend_from_slice(&[
+        0x0F, 0xB7, 0xD2, // movzx edx, dx
+        0x48, 0x8D, 0x4E, 0x14, // lea rcx, [rsi+14h]
+        0x48, 0x83, 0xEC, 0x28, // sub rsp, 28h
+        0x48, 0xB8, // mov rax, wake_after_open
+    ]);
+    s.extend_from_slice(&(wake_after_open as *const () as u64).to_le_bytes());
+    s.extend_from_slice(&[
+        0xFF, 0xD0, // call rax
+        0x48, 0x83, 0xC4, 0x28, // add rsp, 28h
+        0x89, 0xF8, // mov eax, edi
+        0xC3, // ret
+    ]);
+
+    // contended: call open_in_turn(rsi+0x14, di, dx)
+    let contended_at = s.len();
+    s.extend_from_slice(&[
         0x44, 0x0F, 0xB7, 0xC2, // movzx r8d, dx
         0x0F, 0xB7, 0xD7, // movzx edx, di
         0x48, 0x8D, 0x4E, 0x14, // lea rcx, [rsi+14h]
         0x48, 0x83, 0xEC, 0x28, // sub rsp, 28h
         0x48, 0xB8, // mov rax, open_in_turn
-    ];
+    ]);
     s.extend_from_slice(&(open_in_turn as *const () as u64).to_le_bytes());
     s.extend_from_slice(&[
         0xFF, 0xD0, // call rax
@@ -197,6 +257,13 @@ fn stub() -> Vec<u8> {
         0x89, 0xF8, // mov eax, edi
         0xC3, // ret
     ]);
+
+    let wake_rel = i8::try_from((wake_slow_at as isize) - (jne_wake_next as isize))
+        .expect("wake_slow rel8 out of range");
+    let contended_rel = i8::try_from((contended_at as isize) - (jne_contended_next as isize))
+        .expect("contended rel8 out of range");
+    s[jne_wake_disp] = wake_rel as u8;
+    s[jne_contended_disp] = contended_rel as u8;
     s
 }
 
@@ -291,13 +358,39 @@ mod tests {
         assert_eq!(counter.load(Ordering::SeqCst), 8);
         assert!(began.elapsed().as_millis() < u128::from(MOST_MS) / 2, "{:?}", began.elapsed());
         assert!(beds.0.iter().all(|b| b.in_it.load(Ordering::SeqCst) == 0));
+        assert_eq!(SLEEPING.load(Ordering::SeqCst), 0);
     }
 
     #[test]
     fn the_stub_passes_the_counter_and_both_places() {
         let s = stub();
-        assert!(s.len() <= 48, "{}", s.len());
-        assert_eq!(u64::from_le_bytes(s[17..25].try_into().unwrap()), open_in_turn as *const () as u64);
+        assert!(s.len() <= 128, "{}", s.len());
+        // Fast path header: mov eax, edi; lock cmpxchg [rsi+14h], dx; jne contended
+        assert_eq!(&s[0..9], &[0x89, 0xF8, 0x66, 0xF0, 0x0F, 0xB1, 0x56, 0x14, 0x75]);
+        let contended_at = 10usize.wrapping_add_signed(isize::from(s[9] as i8));
+        // mov rax, &SLEEPING; cmp dword ptr [rax], 0; jne wake_slow
+        assert_eq!(&s[10..12], &[0x48, 0xB8]);
+        assert_eq!(u64::from_le_bytes(s[12..20].try_into().unwrap()), (&raw const SLEEPING) as u64);
+        assert_eq!(&s[20..24], &[0x83, 0x38, 0x00, 0x75]);
+        let wake_slow_at = 25usize.wrapping_add_signed(isize::from(s[24] as i8));
+        assert_eq!(&s[25..28], &[0x89, 0xF8, 0xC3]);
+        // wake_slow calls wake_after_open(rsi+0x14, dx)
+        assert_eq!(wake_slow_at, 28);
+        assert_eq!(&s[wake_slow_at..wake_slow_at + 13], &[0x0F, 0xB7, 0xD2, 0x48, 0x8D, 0x4E, 0x14, 0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8]);
+        assert_eq!(
+            u64::from_le_bytes(s[wake_slow_at + 13..wake_slow_at + 21].try_into().unwrap()),
+            wake_after_open as *const () as u64
+        );
+        assert_eq!(&s[wake_slow_at + 21..contended_at], &[0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0x89, 0xF8, 0xC3]);
+        // contended calls open_in_turn(rsi+0x14, di, dx)
+        assert_eq!(
+            &s[contended_at..contended_at + 17],
+            &[0x44, 0x0F, 0xB7, 0xC2, 0x0F, 0xB7, 0xD7, 0x48, 0x8D, 0x4E, 0x14, 0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8]
+        );
+        assert_eq!(
+            u64::from_le_bytes(s[contended_at + 17..contended_at + 25].try_into().unwrap()),
+            open_in_turn as *const () as u64
+        );
         assert_eq!(&s[s.len() - 3..], &[0x89, 0xF8, 0xC3]);
         // The loop's jne goes back to the wait's first byte.
         assert_eq!((WAIT + WAIT_BYTES.len()).wrapping_add_signed(isize::from(WAIT_BYTES[9] as i8)), WAIT);
