@@ -198,6 +198,23 @@ enum Kind {
     PresentEnd = 5,
 }
 
+/// Whether the driver takes `bUseMinQueueTime`; false once it refused a mode that asked for it.
+static MIN_QUEUE_TAKEN: AtomicBool = AtomicBool::new(true);
+
+/// Whether the driver's sleep weighs every overlap of submissions, within a frame as well as
+/// between frames (`LARP_REFLEX_MIN_QUEUE`, default on; lmb PR #126).
+fn min_queue_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_REFLEX_MIN_QUEUE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+        );
+        tracing::info!("Reflex: bUseMinQueueTime (LARP_REFLEX_MIN_QUEUE) on={on}");
+        on
+    })
+}
+
 impl SleepMode {
     fn new(low_latency: bool, boost: bool) -> Self {
         Self {
@@ -206,7 +223,7 @@ impl SleepMode {
             boost: u8::from(boost),
             minimum_interval_us: 0,
             use_markers: 1,
-            use_min_queue_time: 0,
+            use_min_queue_time: u8::from(low_latency && min_queue_wanted() && MIN_QUEUE_TAKEN.load(Relaxed)),
             reserved: [0; 30],
         }
     }
@@ -223,13 +240,44 @@ struct Api {
     latency: Option<unsafe extern "C" fn(*mut c_void, *mut LatencyResults) -> i32>,
 }
 
+type SetSleepMode = unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32;
+
+/// Gives `mode` to the driver, and retries without `bUseMinQueueTime` if the driver refuses it.
+fn give_sleep_mode(set: SetSleepMode, device: usize, mode: &mut SleepMode) -> i32 {
+    // SAFETY: the host device and a structure of the version it names.
+    // The mode is the device's: a swap chain made later takes it.
+    let status = unsafe { set(device as *mut c_void, mode) };
+    if status == 0 || mode.use_min_queue_time == 0 {
+        return status;
+    }
+    mode.use_min_queue_time = 0;
+    // SAFETY: as above.
+    let without = unsafe { set(device as *mut c_void, mode) };
+    if without == 0 {
+        MIN_QUEUE_TAKEN.store(false, Relaxed);
+        tracing::info!(status, "Reflex: driver refused bUseMinQueueTime; mode given without it");
+    }
+    without
+}
+
+/// Streamline's Reflex options have no `bUseMinQueueTime`: re-apply with it via NVAPI.
+fn min_queue_behind_streamline(boost: bool, limit_us: u32) {
+    if !min_queue_wanted() || !MIN_QUEUE_TAKEN.load(Relaxed) {
+        return;
+    }
+    let Ok(api) = API.get_or_init(load) else { return };
+    let mut mode = SleepMode::new(true, boost);
+    mode.minimum_interval_us = limit_us;
+    mode.use_markers = 0;
+    let status = give_sleep_mode(api.set_sleep_mode, api.device, &mut mode);
+    tracing::info!(status, min_queue = mode.use_min_queue_time, "Reflex: Streamline sleep mode updated with bUseMinQueueTime");
+}
+
 impl Api {
     /// Gives the driver its low latency mode: NVAPI's status.
     fn give_mode(&self, low_latency: bool, boost: bool) -> i32 {
         let mut mode = SleepMode::new(low_latency, boost);
-        // SAFETY: the host device and a structure of the version it names.
-        // The mode is the device's: a swap chain made later takes it.
-        unsafe { (self.set_sleep_mode)(self.device as *mut c_void, &mut mode) }
+        give_sleep_mode(self.set_sleep_mode, self.device, &mut mode)
     }
 }
 
@@ -1160,6 +1208,7 @@ fn give(wanted: u8, limit: u32) {
         if !given {
             tracing::warn!(limit_us = limit, "Reflex: Streamline refused the mode; no sleep and no markers");
         } else if on {
+            min_queue_behind_streamline(wanted == Mode::Boost as u8, limit);
             let unlocker = crate::streamline::dlss_fg_unlocker_active();
             let sleep = sl_sleep_policy();
             tracing::info!(
