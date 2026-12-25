@@ -318,18 +318,26 @@ mod bind_prof {
         "multi_tbl",
         "own_built",
     ];
-    const BL_BUCKETS: usize = 10;
+    const BL_BUCKETS: usize = 18;
     const BL_NAMES: [&str; BL_BUCKETS] = [
-        "bl_carry",
-        "bl_fed",
-        "bl_const",
-        "bl_memo",
-        "bl_quick",
-        "bl_fast_tex",
-        "bl_fast_buf",
-        "bl_slow_staged",
-        "bl_slow_other",
-        "bl_non_staged",
+        "bl_carry",        // 0  (stand: carry hit)
+        "bl_fed",          // 1  (stand: fed bytes hit)
+        "bl_const_fast",   // 2  (list_entry: Constant kept_as(Own::Place) or null)
+        "bl_const_heap",   // 3  (list_entry: Constant -> Constants::InHeap)
+        "bl_const_at",     // 4  (list_entry: Constant -> Constants::At / None / Err)
+        "bl_memo",         // 5  (list_entry: staged_memo hit)
+        "bl_quick",        // 6  (list_entry: ProbeOrTake::Quick)
+        "bl_fast_tex",     // 7  (list_entry: ProbeOrTake::Fast && texture)
+        "bl_fbuf_owned",   // 8  (list_entry: Fast !texture, !Uav, answer only_held)
+        "bl_fbuf_refresh", // 9  (list_entry: Fast !texture, !Uav, answer !only_held)
+        "bl_fbuf_uav_buf", // 10 (list_entry: Fast !texture, Uav, answer.is_some() or !View::Unordered)
+        "bl_fbuf_uav_tex", // 11 (list_entry: Fast !texture, Uav, View::Unordered && answer.is_none())
+        "bl_fbuf_other",   // 12 (list_entry: Fast !texture, !Uav, answer.is_none() e.g. try_buffer_copy/RTAS)
+        "bl_slow_made",    // 13 (list_entry: Slow Staged, taken.made)
+        "bl_slow_fb",      // 14 (list_entry: Slow Staged, !made && Found::Fallback)
+        "bl_slow_tbl",     // 15 (list_entry: Slow Staged, !made && Found != Fallback)
+        "bl_slow_other",   // 16 (list_entry: Slow Direct/Other/Refused/Unavailable/Gone)
+        "bl_non_staged",   // 17 (list_entry: non-staged fallback)
     ];
     const BL_TLS_FLUSH: u32 = 64;
     #[derive(Clone, Copy)]
@@ -15682,9 +15690,11 @@ impl State {
                 bind_prof::note_bl(bl_prof, 2, t_le);
                 return constants(index);
             }
+            let mut const_bucket = 4usize;
             let out = match table_constants(list, host, &mut self.memo, &mut self.fed_held, address, size) {
                 Err(UploadUnavailable) => Entry::unavailable(read, host.title_null()),
                 Ok(Some(Constants::InHeap(units))) => {
+                    const_bucket = 3;
                     count(constant_kind);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -15707,7 +15717,7 @@ impl State {
                     Some(Entry { shift: 0, word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
                 }
             };
-            bind_prof::note_bl(bl_prof, 2, t_le);
+            bind_prof::note_bl(bl_prof, const_bucket, t_le);
             return out;
         }
         let record = match decoded {
@@ -15729,7 +15739,7 @@ impl State {
             count(staged_kind);
             as_constants();
             let lasts = ready.unwrap_or(if e.texture() { Lasts::Textures } else { Lasts::Buffers });
-            bind_prof::note_bl(bl_prof, 3, t_le);
+            bind_prof::note_bl(bl_prof, 5, t_le);
             return Some(Entry { shift: e.bias() as u8, word: e.slot, owed: ready.is_none(), lasts, own: Own::None });
         }
         // What follows a view's slot: its memory made readable if the stage
@@ -15777,7 +15787,7 @@ impl State {
                         count(staged_kind);
                         as_constants();
                         let lasts = ready.unwrap_or(if q.texture { Lasts::Textures } else { Lasts::Buffers });
-                        bind_prof::note_bl(bl_prof, 4, t_le);
+                        bind_prof::note_bl(bl_prof, 6, t_le);
                         return Some(Entry { shift: q.shift, word: q.index, owed: ready.is_none(), lasts, own: Own::None });
                     }
                     stage::ProbeOrTake::Fast(fast) => {
@@ -15807,7 +15817,7 @@ impl State {
                                 let out = self.list_entry_non_staged(
                                     list, host, heap_key, kind, read, kept, Some(view),
                                 );
-                                bind_prof::note_bl(bl_prof, 8, t_le);
+                                bind_prof::note_bl(bl_prof, 16, t_le);
                                 return out;
                             }
                             Got::Refused(view) => {
@@ -15824,11 +15834,11 @@ impl State {
                                 let steady = after(&view, None).ok()?;
                                 count(single_kind);
                                 as_constants();
-                                bind_prof::note_bl(bl_prof, 8, t_le);
+                                bind_prof::note_bl(bl_prof, 16, t_le);
                                 return Some(Entry { shift: 0, word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
                             }
                             Got::Unavailable => {
-                                bind_prof::note_bl(bl_prof, 8, t_le);
+                                bind_prof::note_bl(bl_prof, 16, t_le);
                                 return Entry::unavailable(read, host.title_null());
                             }
                             Got::Gone => None,
@@ -15883,15 +15893,39 @@ impl State {
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(if texture { Lasts::Textures } else { Lasts::Buffers });
-                    let bucket = if from_slow { 7 } else if texture { 5 } else { 6 };
-                    bind_prof::note_bl(bl_prof, bucket, t_le);
+                    if bl_prof {
+                        let bucket = if from_slow {
+                            if taken.made {
+                                13
+                            } else if taken.found == Found::Fallback {
+                                14
+                            } else {
+                                15
+                            }
+                        } else if texture {
+                            7
+                        } else if kind == ResourceType::Uav {
+                            if matches!(taken.view(), View::Unordered(..)) && taken.answer().is_none() {
+                                11
+                            } else {
+                                10
+                            }
+                        } else {
+                            match taken.answer() {
+                                Some(((shadow, ..), ..)) if shadow.only_held() => 8,
+                                Some(_) => 9,
+                                None => 12,
+                            }
+                        };
+                        bind_prof::note_bl(true, bucket, t_le);
+                    }
                     return Some(Entry { shift: fast.shift, word: index, owed: ready.is_none(), lasts, own: Own::None });
                 }
-                bl_bucket = if from_slow { 8 } else { 9 };
+                bl_bucket = if from_slow { 16 } else { 17 };
                 None
             }
             _ => {
-                bl_bucket = 9;
+                bl_bucket = 17;
                 let view = decoded_view(decoded).map(Box::new);
                 if record.is_some() && view.as_deref().is_some_and(|v| !matches!(v, View::Constant(..))) {
                     count(elsewhere_kind);
@@ -17833,8 +17867,14 @@ fn readable(
         return Ok(Some(Steady::Any));
     }
     let mut steady = None;
-    // A texture view's resolution, kept by its staged view.
-    let kept = staged.and_then(crate::descriptor::stage::Taken::texture);
+    let staged_answer = staged.and_then(crate::descriptor::stage::Taken::answer);
+    // A staged view with a resolved buffer `Answer` is never a placed texture,
+    // so skip both `Taken::texture()` and `placed_texture()` for it.
+    let kept = if staged_answer.is_some() {
+        None
+    } else {
+        staged.and_then(crate::descriptor::stage::Taken::texture)
+    };
     #[cfg(feature = "diagnostics")]
     if let Some(kept) = kept {
         use crate::descriptor::host::texture_check;
@@ -17842,18 +17882,22 @@ fn readable(
         texture_check::compare(view, kept);
     }
     let fresh_placed;
-    let placed = match kept {
-        Some(kept) => kept.placed.as_ref(),
-        None => {
-            fresh_placed = crate::descriptor::host::placed_texture(view);
-            fresh_placed.as_ref()
+    let placed = if staged_answer.is_some() {
+        None
+    } else {
+        match kept {
+            Some(kept) => kept.placed.as_ref(),
+            None => {
+                fresh_placed = crate::descriptor::host::placed_texture(view);
+                fresh_placed.as_ref()
+            }
         }
     };
     let view = placed.unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     let fresh;
-    let copy = match staged.and_then(crate::descriptor::stage::Taken::answer) {
+    let copy = match staged_answer {
         Some((resolved, _stamp, _range)) => {
             #[cfg(feature = "diagnostics")]
             {
@@ -17935,6 +17979,9 @@ fn readable(
                 }
             }
         }
+        #[cfg(feature = "diagnostics")]
+        drawstat::add(found, 1);
+        return Ok(steady);
     }
     #[cfg(feature = "diagnostics")]
     if found == drawstat::OTHER && view.is_buffer() {
