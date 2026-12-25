@@ -293,12 +293,126 @@ fn snapshot_process_threads() -> Vec<(u32, u64)> {
     Vec::new()
 }
 
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn pc_prof_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_PC_PROF")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn sample_thread_pcs(tid: u32, prio: i32, start: usize) {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT,
+        THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    };
+
+    #[repr(C, align(16))]
+    struct RawContext([u8; 1232]);
+
+    unsafe extern "system" {
+        fn GetThreadContext(thread: *mut c_void, context: *mut RawContext) -> i32;
+    }
+
+    const CONTEXT_CONTROL_AMD64: u32 = 0x0010_0001;
+    // SAFETY: never suspend the calling thread; always pair SuspendThread with ResumeThread.
+    unsafe {
+        if tid == GetCurrentThreadId() {
+            return;
+        }
+        let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, tid);
+        if h.is_null() {
+            return;
+        }
+        let mut rips = Vec::with_capacity(150);
+        for _ in 0..150 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            if SuspendThread(h) == u32::MAX {
+                continue;
+            }
+            let mut ctx = RawContext([0u8; 1232]);
+            ctx.0[0x30..0x34].copy_from_slice(&CONTEXT_CONTROL_AMD64.to_le_bytes());
+            let ok = GetThreadContext(h.cast(), &mut ctx);
+            let _ = ResumeThread(h);
+            if ok != 0 {
+                let rip = usize::from_le_bytes(ctx.0[0xF8..0x100].try_into().unwrap());
+                if rip != 0 {
+                    rips.push(rip);
+                }
+            }
+        }
+        CloseHandle(h);
+        if rips.is_empty() {
+            return;
+        }
+        let mut mod_counts: HashMap<String, usize> = HashMap::new();
+        let mut buckets: HashMap<(String, usize), usize> = HashMap::new();
+        for rip in rips.iter().copied() {
+            let mut hmod = std::ptr::null_mut();
+            let (mname, offset) = if GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                rip as *const u16,
+                &mut hmod,
+            ) != 0
+                && !hmod.is_null()
+            {
+                let mut wbuf = [0u16; 260];
+                let n = GetModuleFileNameW(hmod, wbuf.as_mut_ptr(), wbuf.len() as u32) as usize;
+                let full = String::from_utf16_lossy(&wbuf[..n.min(wbuf.len())]);
+                let base = full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string();
+                (base, (rip - (hmod as usize)) & !0x3f)
+            } else {
+                ("guest".to_string(), rip & !0x3f)
+            };
+            *mod_counts.entry(mname.clone()).or_insert(0) += 1;
+            *buckets.entry((mname, offset)).or_insert(0) += 1;
+        }
+        let total = rips.len() as f64;
+        let mut mods: Vec<(String, usize)> = mod_counts.into_iter().collect();
+        mods.sort_by(|a, b| b.1.cmp(&a.1));
+        let mod_str = mods
+            .into_iter()
+            .take(6)
+            .map(|(m, c)| format!("{m}={:.1}%", c as f64 * 100.0 / total))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut top: Vec<((String, usize), usize)> = buckets.into_iter().collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1));
+        let top_str = top
+            .into_iter()
+            .take(12)
+            .map(|((m, off), c)| format!("{m}+{off:#x}({c})"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        tracing::info!(
+            "pc_prof tid={} prio={} start={:#x} samples={} modules=[{}] top=[{}]",
+            tid,
+            prio,
+            start,
+            rips.len(),
+            mod_str,
+            top_str
+        );
+    }
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn thread_label(tid: u32) -> (String, i32, usize) {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
     use windows_sys::Win32::System::Threading::{
-        GetThreadDescription, GetThreadPriority, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+        GetThreadDescription, GetThreadPriority, OpenThread, THREAD_QUERY_INFORMATION,
+        THREAD_QUERY_LIMITED_INFORMATION,
     };
     #[link(name = "ntdll", kind = "raw-dylib")]
     unsafe extern "system" {
@@ -313,7 +427,10 @@ fn thread_label(tid: u32) -> (String, i32, usize) {
     const THREAD_QUERY_SET_WIN32_START_ADDRESS: u32 = 9;
     // SAFETY: plain query handle for thread description, priority, and Win32 start address; always closed.
     unsafe {
-        let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
+        let mut h = OpenThread(THREAD_QUERY_INFORMATION, 0, tid);
+        if h.is_null() {
+            h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
+        }
         if h.is_null() {
             return (String::new(), 0, 0);
         }
@@ -352,10 +469,12 @@ pub(crate) fn thread_prof_line() {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
         if !thread_prof_enabled() {
             return;
         }
         static PREV: Mutex<Option<(Instant, Vec<(u32, u64)>)>> = Mutex::new(None);
+        static WINDOW: AtomicUsize = AtomicUsize::new(0);
         let now = Instant::now();
         let cur = snapshot_process_threads();
         let mut guard = PREV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -380,12 +499,17 @@ pub(crate) fn thread_prof_line() {
         if deltas.is_empty() {
             return;
         }
+        let win = WINDOW.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut pc_targets = Vec::new();
         let mut out = String::new();
         for (i, (tid, pct)) in deltas.into_iter().enumerate() {
             if i > 0 {
                 out.push_str(" | ");
             }
             let (name, prio, start) = thread_label(tid);
+            if i < 2 {
+                pc_targets.push((tid, prio, start));
+            }
             use std::fmt::Write;
             if name.is_empty() {
                 let _ = write!(out, "#{} tid={} prio={} start={:#x} pct={:.1}%", i + 1, tid, prio, start, pct);
@@ -394,6 +518,11 @@ pub(crate) fn thread_prof_line() {
             }
         }
         tracing::info!("thread_prof ({:.1}s): {}", now.duration_since(prev_at).as_secs_f64(), out);
+        if pc_prof_enabled() && matches!(win, 6 | 12) {
+            for (tid, prio, start) in pc_targets {
+                sample_thread_pcs(tid, prio, start);
+            }
+        }
     }
 }
 

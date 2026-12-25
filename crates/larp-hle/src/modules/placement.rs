@@ -255,9 +255,9 @@ fn symmetric_ccd_pair(caches: &[(u64, u64)], fast: u64, allowed: u64) -> Option<
 fn ccd_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        matches!(
+        !matches!(
             std::env::var("LARP_CCD_SPLIT").ok().as_deref().map(str::trim),
-            Some("1" | "on" | "true" | "ON" | "TRUE")
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
         )
     })
 }
