@@ -3977,15 +3977,12 @@ pub(crate) fn shadow_od() -> bool {
 
 /// The adapter's name if it is an NVIDIA card on native Windows (lmb PR #149).
 pub(crate) fn native_nvidia_name() -> Option<String> {
-    if on_wine() {
+    if !crate::vendor::native_nvidia() {
         return None;
     }
     let host = HOST.get()?.as_ref().ok()?;
     // SAFETY: plain DXGI descriptor query on live adapter.
     let desc = unsafe { host.adapter.as_ref()?.GetDesc1() }.ok()?;
-    if desc.VendorId != 0x10de {
-        return None;
-    }
     let len = desc
         .Description
         .iter()

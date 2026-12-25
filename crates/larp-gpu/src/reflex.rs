@@ -2440,7 +2440,8 @@ mod tests {
         assert!(!s.pace(CpuSleep::Auto, false));
         MODE_STATUS.set(0);
         assert!(s.pace(CpuSleep::Auto, false));
-        assert_eq!(MODES.take(), [(0, 0), (0, 0), (1, 0), (1, 0)]);
+        // The third call returns -1 with bUseMinQueueTime=1 and retries with bUseMinQueueTime=0.
+        assert_eq!(MODES.take(), [(0, 0), (0, 0), (1, 0), (1, 0), (1, 0)]);
     }
 
     #[test]
