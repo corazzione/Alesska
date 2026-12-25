@@ -1288,11 +1288,16 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let started = Instant::now();
     let startup = recovering_preloads();
-    let made_here_flag = (startup || !drivercache::adaptive() || drivercache::warm_mapped()) && claim(p);
+    let can_make_here = startup || !drivercache::adaptive() || drivercache::warm_mapped();
+    let made_here_flag = can_make_here
+        && if claim_direct_enabled() { claim_direct(p) } else { claim(p) };
     if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else if p.made.get().is_none() {
+        // Ensure `p` is queued if `ready()` bypassed `start()` for direct claiming
+        // (e.g. when `can_make_here` was false), preventing an infinite worker wait.
+        start(p, REQUESTED);
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         wait_for_worker(p, frame, started, worker_wait_limit(p, startup));
     }
@@ -1579,6 +1584,26 @@ fn bump(p: &Arc<Pending>) {
 /// - A draw or dispatch whose loss lasts ([`Pending::lasting`]) waits on
 ///   past the frame's wait ([`wait_lasting`]).
 ///
+/// Claims `p` directly for the waiting thread: transitions `NOT_QUEUED -> MAKING`
+/// (incrementing `WAITING`/`PEAK` to keep `finished()` balanced) or `QUEUED/REQUESTED -> MAKING`
+/// (keeping `WAITING` unchanged since `start()` already counted it).
+fn claim_direct(p: &Pending) -> bool {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = p.queue_state.load(Ordering::Relaxed);
+    match state {
+        NOT_QUEUED => {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            true
+        }
+        QUEUED | REQUESTED => {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Takes `p` from the queue for the calling thread to make, if it is queued
 /// and no worker has taken it ([`Queue::pop_any`] passes it over then); whether
 /// it did.
@@ -6356,5 +6381,29 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+
+    #[test]
+    fn claim_direct_transitions_and_balances_waiting() {
+        let p = Pending::new(Vec::new(), None);
+        let before = WAITING.load(Ordering::Relaxed);
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(claim_direct(&p));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+        assert_eq!(WAITING.load(Ordering::Relaxed), before + 1);
+        assert!(!claim_direct(&p), "second claim while MAKING must fail");
+        assert_eq!(WAITING.load(Ordering::Relaxed), before + 1);
+        // Simulate `finished()` restoring WAITING.
+        WAITING.fetch_sub(1, Ordering::Relaxed);
+        assert_eq!(WAITING.load(Ordering::Relaxed), before);
+        // Pre-queued items must not double-increment WAITING.
+        let p2 = Pending::new(Vec::new(), None);
+        p2.queue_state.store(REQUESTED, Ordering::Relaxed);
+        WAITING.fetch_add(1, Ordering::Relaxed);
+        assert!(claim_direct(&p2));
+        assert_eq!(p2.queue_state.load(Ordering::Relaxed), MAKING);
+        assert_eq!(WAITING.load(Ordering::Relaxed), before + 1);
+        WAITING.fetch_sub(1, Ordering::Relaxed);
+        assert_eq!(WAITING.load(Ordering::Relaxed), before);
     }
 }

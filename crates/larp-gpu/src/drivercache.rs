@@ -535,10 +535,17 @@ fn cache_prefix(nt: &str) -> Option<String> {
 
 /// Called before pipeline workers start and from periodic host maintenance.
 /// Publish the pending check before an idle worker can be delayed by compilation.
+fn should_start_default(raw: Option<&str>, native_nvidia: bool) -> bool {
+    raw.is_some() || native_nvidia
+}
+
 pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         let value = std::env::var("LARP_DRIVER_CACHE_TRIM").ok();
+        if !should_start_default(value.as_deref(), crate::vendor::native_nvidia()) {
+            return;
+        }
         let Some(schedule) = Schedule::parse(value.as_deref()) else {
             return;
         };
@@ -2239,5 +2246,14 @@ mod tests {
         let before = crate::host::now_ms();
         BurstTimer::default().completed(Instant::now());
         assert!(RESTED_MS.load(Ordering::Relaxed) >= before + BurstTimer::COOLDOWN.as_millis() as u64);
+    }
+
+    #[test]
+    fn driver_cache_default_is_nvidia_only() {
+        assert!(should_start_default(None, true));
+        assert!(!should_start_default(None, false));
+        assert!(should_start_default(Some("1"), false));
+        assert!(should_start_default(Some("0"), true));
+        assert_eq!(Schedule::parse(Some("0")), None);
     }
 }
