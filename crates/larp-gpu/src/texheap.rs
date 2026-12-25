@@ -50,6 +50,7 @@ unsafe extern "C" {
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
         grow_room: u64,
+        fast_only: i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
@@ -176,6 +177,21 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
         .as_ref()
 }
 
+/// Whether `texture` first tries placing inside existing D3D12MA blocks
+/// (`fast_only = 1`) without touching `cardmem::grow_room`
+/// (`LARP_TEXHEAP_FAST_PLACE`, default on; vodka-rdna PR #7).
+fn parse_fast_place(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn fast_place_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_fast_place(std::env::var("LARP_TEXHEAP_FAST_PLACE").ok().as_deref()))
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
@@ -189,22 +205,59 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow_room = crate::cardmem::grow_room();
-    // SAFETY: the allocator and the device are live; `desc` is a whole
-    // description the caller holds; the out pointers are ours.
-    let made = unsafe {
-        larp_d3d12ma_texture(
-            allocator.raw,
-            host.device.as_raw(),
-            desc,
-            state.0,
-            grow_room,
-            &mut texture,
-            &mut bytes,
-            &mut how,
-            &mut saved,
-        )
+    let mut made = if fast_place_enabled() {
+        // SAFETY: the allocator and the device are live; `desc` is a whole
+        // description the caller holds; the out pointers are ours.
+        unsafe {
+            larp_d3d12ma_texture(
+                allocator.raw,
+                host.device.as_raw(),
+                desc,
+                state.0,
+                0,
+                1,
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+            )
+        }
+    } else {
+        let grow_room = crate::cardmem::grow_room();
+        // SAFETY: as above.
+        unsafe {
+            larp_d3d12ma_texture(
+                allocator.raw,
+                host.device.as_raw(),
+                desc,
+                state.0,
+                grow_room,
+                0,
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+            )
+        }
     };
+    if fast_place_enabled() && (made.is_err() || texture.is_null()) {
+        let grow_room = crate::cardmem::grow_room();
+        // SAFETY: retry with full growth policy and 4K/64K fallback.
+        made = unsafe {
+            larp_d3d12ma_texture(
+                allocator.raw,
+                host.device.as_raw(),
+                desc,
+                state.0,
+                grow_room,
+                0,
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+            )
+        };
+    }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -506,7 +559,7 @@ mod tests {
             };
             let place = |texture: &mut *mut c_void| {
                 let (mut bytes, mut how, mut saved) = (0, 0, 0);
-                larp_d3d12ma_texture(heaps, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, u64::MAX, texture, &mut bytes, &mut how, &mut saved)
+                larp_d3d12ma_texture(heaps, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, u64::MAX, 0, texture, &mut bytes, &mut how, &mut saved)
             };
             let taken = || {
                 let (mut all, mut taken) = (0, 0);
