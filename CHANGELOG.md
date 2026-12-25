@@ -27,9 +27,6 @@ Major CPU, scheduler, memory-path, and descriptor-table optimization update over
 | **AMD RDNA 2 / 3 / 4 (RX 6000–9000)** | **+20% to +55% incl. CPU (est.)** | Skipped NVIDIA cache scan, ReBAR direct WC writes, copy-queue tiles, deferred FSR dispatches, CPU wins above |
 | **NVIDIA RTX (30/40/50 series)** | **+15% to +45% incl. CPU (est.)** | ReBAR direct writes, `LARP_CARRIERS`, RT shadow span cache, subrender LPT/splits, descriptor table wins |
 
-### Known Issues
-- **#1** (`https://github.com/corazzione/Alesska/issues/1`): investigating sparse white speckle pixels in deep night shadows seen on v1.0.1 DWM/overlay captures (stronger on `series-s`, lighter on `series-x`; not present in pre-overlay `LARP_CAPTURE` PNGs of the same tree on thin-LTO).
-
 ## 1.0.0 — 2026-12-24
 
 First public Alesska release, built on the unified v0.9.2 base with integrated `vodka-rdna` and `larp-more-better` improvements.
