@@ -304,7 +304,7 @@ fn pc_prof_enabled() -> bool {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn sample_thread_pcs(tid: u32, prio: i32, start: usize) {
+fn sample_thread_pcs(stage: &str, frame: u64, tid: u32, prio: i32, start: usize, name: &str) {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -334,8 +334,8 @@ fn sample_thread_pcs(tid: u32, prio: i32, start: usize) {
         if h.is_null() {
             return;
         }
-        let mut rips = Vec::with_capacity(150);
-        for _ in 0..150 {
+        let mut rips = Vec::with_capacity(200);
+        for _ in 0..200 {
             std::thread::sleep(std::time::Duration::from_millis(2));
             if SuspendThread(h) == u32::MAX {
                 continue;
@@ -390,15 +390,18 @@ fn sample_thread_pcs(tid: u32, prio: i32, start: usize) {
         top.sort_by(|a, b| b.1.cmp(&a.1));
         let top_str = top
             .into_iter()
-            .take(12)
+            .take(15)
             .map(|((m, off), c)| format!("{m}+{off:#x}({c})"))
             .collect::<Vec<_>>()
             .join(" ");
         tracing::info!(
-            "pc_prof tid={} prio={} start={:#x} samples={} modules=[{}] top=[{}]",
+            "pc_prof stage={} frame={} tid={} prio={} start={:#x} name={:?} samples={} modules=[{}] top=[{}]",
+            stage,
+            frame,
             tid,
             prio,
             start,
+            name,
             rips.len(),
             mod_str,
             top_str
@@ -469,12 +472,13 @@ pub(crate) fn thread_prof_line() {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         use std::sync::Mutex;
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::AtomicU8;
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
         if !thread_prof_enabled() {
             return;
         }
         static PREV: Mutex<Option<(Instant, Vec<(u32, u64)>)>> = Mutex::new(None);
-        static WINDOW: AtomicUsize = AtomicUsize::new(0);
+        static PC_STAGE: AtomicU8 = AtomicU8::new(0);
         let now = Instant::now();
         let cur = snapshot_process_threads();
         let mut guard = PREV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -499,8 +503,10 @@ pub(crate) fn thread_prof_line() {
         if deltas.is_empty() {
             return;
         }
-        let win = WINDOW.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut pc_targets = Vec::new();
+        let cur_frame = crate::frame::current();
+        let caller_tid = unsafe { GetCurrentThreadId() };
+        let mut pc_targets: Vec<(u32, i32, usize, String)> = Vec::with_capacity(3);
+        let mut picked_list = false;
         let mut out = String::new();
         for (i, (tid, pct)) in deltas.into_iter().enumerate() {
             if i > 0 {
@@ -508,7 +514,13 @@ pub(crate) fn thread_prof_line() {
             }
             let (name, prio, start) = thread_label(tid);
             if i < 2 {
-                pc_targets.push((tid, prio, start));
+                if name.starts_with("larp-list-") {
+                    picked_list = true;
+                }
+                pc_targets.push((tid, prio, start, name.clone()));
+            } else if !picked_list && name.starts_with("larp-list-") && pc_targets.len() < 3 {
+                picked_list = true;
+                pc_targets.push((tid, prio, start, name.clone()));
             }
             use std::fmt::Write;
             if name.is_empty() {
@@ -517,10 +529,33 @@ pub(crate) fn thread_prof_line() {
                 let _ = write!(out, "#{} tid={} prio={} name={:?} pct={:.1}%", i + 1, tid, prio, name, pct);
             }
         }
-        tracing::info!("thread_prof ({:.1}s): {}", now.duration_since(prev_at).as_secs_f64(), out);
-        if pc_prof_enabled() && matches!(win, 6 | 12) {
-            for (tid, prio, start) in pc_targets {
-                sample_thread_pcs(tid, prio, start);
+        tracing::info!(
+            "thread_prof ({:.1}s) frame={} caller_tid={}: {}",
+            now.duration_since(prev_at).as_secs_f64(),
+            cur_frame,
+            caller_tid,
+            out
+        );
+        if pc_prof_enabled() && !pc_targets.is_empty() {
+            let stage = if cur_frame >= 1000
+                && PC_STAGE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok()
+            {
+                Some("day")
+            } else if cur_frame >= 2200
+                && PC_STAGE.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire).is_ok()
+            {
+                Some("night")
+            } else {
+                None
+            };
+            if let Some(stage) = stage {
+                let _ = std::thread::Builder::new()
+                    .name("larp-pc-prof".into())
+                    .spawn(move || {
+                        for (tid, prio, start, name) in pc_targets {
+                            sample_thread_pcs(stage, cur_frame, tid, prio, start, &name);
+                        }
+                    });
             }
         }
     }
