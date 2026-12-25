@@ -14863,15 +14863,19 @@ impl Host {
     fn mips_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
+        let detail_on = hitch_detail::enabled().is_some();
+        let t0 = detail_on.then(std::time::Instant::now);
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
         crate::mips::land_needed();
+        let t_land = t0.map(|_| std::time::Instant::now());
         let ops = crate::mips::take();
         if ops.is_empty() {
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         crate::mips::prepare_burst(&ops);
+        let t_burst = t0.map(|_| std::time::Instant::now());
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
             texture: ID3D12Resource,
@@ -14957,6 +14961,7 @@ impl Host {
                 }
             }
         }
+        let t_resolve = t0.map(|_| std::time::Instant::now());
         let private = private_texture_batch(
             async_texture_uploads(), complete && !resolved.is_empty() && resolved.len() + shows.len() == ops.len(),
             seen.iter().map(|s| &*s.hosted),
@@ -15110,6 +15115,20 @@ impl Host {
         };
         if let Err(e) = sent {
             fail_hr(e.code(), format_args!("the mip handles' copies could not be sent ({e})"));
+        }
+        if let (Some(t0), Some(t_land), Some(t_burst), Some(t_resolve)) = (t0, t_land, t_burst, t_resolve) {
+            let total = t0.elapsed();
+            if total.as_secs_f64() * 1e3 >= 2.0 {
+                tracing::info!(
+                    ops = ops.len(),
+                    total_ms = format_args!("{:.2}", total.as_secs_f64() * 1e3),
+                    land_ms = format_args!("{:.2}", (t_land - t0).as_secs_f64() * 1e3),
+                    burst_ms = format_args!("{:.2}", (t_burst - t_land).as_secs_f64() * 1e3),
+                    resolve_ms = format_args!("{:.2}", (t_resolve - t_burst).as_secs_f64() * 1e3),
+                    record_exec_ms = format_args!("{:.2}", t_resolve.elapsed().as_secs_f64() * 1e3),
+                    "mips_send slow detail"
+                );
+            }
         }
         for s in &seen {
             s.hosted.drained();
@@ -17831,22 +17850,39 @@ impl Host {
         if let Some(laps) = &mut laps {
             laps.mark(hitch_detail::SendPart::Buffers);
         }
+        let cq_t0 = laps.is_some().then(std::time::Instant::now);
         copy_batch.flush(self, this_submission);
+        let cq_t1 = cq_t0.map(|_| std::time::Instant::now());
         // The last drain is taken: the uploads recorded for this call go to
         // the front of its helper lists.
         if let Some(prelude) = &mut prelude_sends {
             self.close_prelude_uploads(prelude);
         }
+        let cq_t2 = cq_t0.map(|_| std::time::Instant::now());
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.
         crate::heapfeed::cut(this_submission);
+        let cq_t3 = cq_t0.map(|_| std::time::Instant::now());
         // P0: `EXECUTED` must reach this cut on every path past it; fired
         // after the execute below, with the drop as backstop.
         let mut cut_executed = CutExecuted::executed(this_submission);
         // Signal after the copy uploads so the fence can complete during
         // tile mapping and the rest of submission preparation.
         self.signal_copies();
+        if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (cq_t0, cq_t1, cq_t2, cq_t3) {
+            let total = t0.elapsed();
+            if total.as_secs_f64() * 1e3 >= 2.0 {
+                tracing::info!(
+                    total_ms = format_args!("{:.2}", total.as_secs_f64() * 1e3),
+                    flush_ms = format_args!("{:.2}", (t1 - t0).as_secs_f64() * 1e3),
+                    prelude_ms = format_args!("{:.2}", (t2 - t1).as_secs_f64() * 1e3),
+                    cut_ms = format_args!("{:.2}", (t3 - t2).as_secs_f64() * 1e3),
+                    signal_ms = format_args!("{:.2}", t3.elapsed().as_secs_f64() * 1e3),
+                    "copy_queue slow detail"
+                );
+            }
+        }
         if let Some(laps) = &mut laps {
             laps.mark(hitch_detail::SendPart::CopyQueue);
         }

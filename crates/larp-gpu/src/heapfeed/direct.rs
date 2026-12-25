@@ -102,13 +102,10 @@ pub(crate) fn wanted() -> bool {
 }
 
 fn requested(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        let v = v.trim();
-        v == "1"
-            || v.eq_ignore_ascii_case("auto")
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-    })
+    match value.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+    }
 }
 
 /// Whether writes in place are decided on the shards' path:
@@ -425,6 +422,7 @@ static WRITE_ORDER: Mutex<()> = Mutex::new(());
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static WRITING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static WRITING_WAITERS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 /// Writes in place and bytes; announcements queued instead because of a
 /// mark (copy pending, submission in flight) and bytes; since the last line.
@@ -571,7 +569,11 @@ fn drain() {
 /// buffer, drained first ([`drain`]).
 pub(super) fn written(epoch: u64, n: usize) {
     drain();
-    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
+    let slot = (epoch & 1) as usize;
+    let prev = WRITING[slot].fetch_sub(n as u64, AcqRel);
+    if prev == n as u64 && WRITING_WAITERS[slot].load(SeqCst) != 0 {
+        crate::fence::wake_address(WRITING[slot].as_ptr().cast());
+    }
 }
 
 /// Submission `number` is past its last take of the feed's copies, under the
@@ -615,24 +617,58 @@ pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
-/// their bytes in the card buffer: a short spin, then yields, then 1 ms sleep
-/// backoff to avoid Windows priority-inversion starvation. The feed's lock is
-/// not held.
+/// their bytes in the card buffer: a short spin, then yields, then
+/// `WaitOnAddress` so writers wake the cut immediately without sleeping 1 ms.
+/// The feed's lock is not held.
 pub(super) fn wait_written(epoch: u64) {
-    let writing = &WRITING[(epoch & 1) as usize];
+    let slot = (epoch & 1) as usize;
+    let writing = &WRITING[slot];
     for _ in 0..2_000 {
         if writing.load(Acquire) == 0 {
             return;
         }
         std::hint::spin_loop();
     }
+    struct WaiterGuard(usize);
+    impl Drop for WaiterGuard {
+        fn drop(&mut self) {
+            WRITING_WAITERS[self.0].fetch_sub(1, Release);
+        }
+    }
     let mut yields = 0u32;
-    while writing.load(Acquire) != 0 {
+    let mut _waiter: Option<WaiterGuard> = None;
+    loop {
+        let cur = writing.load(Acquire);
+        if cur == 0 {
+            return;
+        }
         if yields < 256 {
             yields += 1;
             std::thread::yield_now();
         } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            if _waiter.is_none() {
+                WRITING_WAITERS[slot].fetch_add(1, SeqCst);
+                _waiter = Some(WaiterGuard(slot));
+                // Re-check after publishing waiter count so a concurrent
+                // `written()` reaching zero cannot miss the wakeup.
+                if writing.load(Acquire) == 0 {
+                    return;
+                }
+            }
+            let cur = writing.load(Acquire);
+            if cur == 0 {
+                return;
+            }
+            // SAFETY: `writing` is a live static `AtomicU64`; `cur` lives on
+            // the stack for the duration of the wait call.
+            unsafe {
+                crate::fence::wait_on_address(
+                    writing.as_ptr().cast(),
+                    std::ptr::from_ref(&cur).cast(),
+                    size_of::<u64>(),
+                    1,
+                );
+            }
         }
     }
 }
@@ -792,12 +828,13 @@ mod tests {
     }
 
     #[test]
-    fn direct_is_opt_in_by_default() {
-        assert!(!super::requested(None));
-        for value in ["auto", "1", "on", " TRUE "] {
+    fn direct_is_on_by_default_and_opts_out() {
+        assert!(super::requested(None));
+        assert!(super::requested(Some("")));
+        for value in ["auto", "1", "on", " TRUE ", "unknown"] {
             assert!(super::requested(Some(value)), "{value}");
         }
-        for value in ["0", "off", " false ", "OFF", "unknown"] {
+        for value in ["0", "off", " false ", "OFF", "no"] {
             assert!(!super::requested(Some(value)), "{value}");
         }
     }
