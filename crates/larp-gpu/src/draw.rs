@@ -1195,9 +1195,10 @@ pub(crate) struct State {
     /// for fed-heap `bytes` entries, keyed by `(heap_key, record_words, kind)`.
     /// Eliminates ~2,500 redundant `CreateShaderResourceView` + slot allocations/frame.
     byte_views: crate::host::FastMap<(usize, [u64; 4], u8), u32>,
-    /// Per-list cache of single-table stage `Source::Own` scratch placements for
-    /// standing tables with `built.bytes` overlapping `table_plan.slot_bits`,
-    /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `OwnPlacement`.
+    /// Per-list cache of stage `Source::Own` scratch placements (single-table
+    /// and multi-table) for standing tables with `built.bytes` overlapping
+    /// `table_plan.slot_bits` or packed shifts, keyed by
+    /// `(built_chunk, built_offset, table_plan_ptr)` -> `OwnPlacement`.
     /// `(list_id, refresh_epoch, stage_seq, objects_emptied, stage_moved)` for
     /// `own_table_cache` and `byte_views`.
     own_cache_key: (u64, u64, u64, u64, u64),
@@ -1885,6 +1886,7 @@ struct Scratch {
 struct OwnPlacement {
     place: (usize, u64, usize),
     records: Box<[(usize, [u64; 4])]>,
+    words: Box<[u32]>,
 }
 
 impl OwnPlacement {
@@ -4525,6 +4527,8 @@ enum Source {
     Table(At),
     /// From this word of `Scratch::words` on.
     Own(usize),
+    /// Reused from `State::own_table_cache` (words kept for multi-chunk converge).
+    CachedOwn((usize, u64, usize)),
 }
 
 const STAGED_MEMO_SETS: usize = 256;
@@ -4652,13 +4656,15 @@ fn transient_mode() -> TransientMode {
     static MODE: std::sync::OnceLock<TransientMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         const FLAG: &str = "LARP_TRANSIENT_TABLE_CACHE";
-        if !opt_flag(FLAG) {
-            TransientMode::Off
-        } else if cfg!(feature = "diagnostics") || std::env::var(FLAG).is_ok_and(|v| v.trim().eq_ignore_ascii_case("probe")) {
-            // Diagnostics must still run carry_checked, constcheck and shows.
-            TransientMode::Probe
-        } else {
-            TransientMode::Reuse
+        let val = std::env::var(FLAG).ok();
+        match val.as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("probe") => TransientMode::Probe,
+            Some("1" | "true" | "on" | "reuse") if cfg!(feature = "diagnostics") => {
+                // Diagnostics must still run carry_checked, constcheck and shows.
+                TransientMode::Probe
+            }
+            Some("1" | "true" | "on" | "reuse") => TransientMode::Reuse,
+            _ => TransientMode::Off,
         }
     })
 }
@@ -14301,7 +14307,8 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
-        let mut last_own = None;
+        let mut pending_owns: smallvec::SmallVec<[(usize, (usize, u64, usize), Box<[(usize, [u64; 4])]>); 4]> =
+            smallvec::SmallVec::new();
         let prof = bind_prof::enabled();
         if prof && plan.tables.len() > 1 {
             bind_prof::inc_tl_ev(prof, 6);
@@ -14370,7 +14377,6 @@ impl State {
                 Described::Persistent(i) => crate::tablefill::writes(i),
                 _ => 0,
             };
-            let single_table_stage = plan.tables.len() == 1;
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
             let persistent = matches!(described, Described::Persistent(_));
             // The diagnostic check reads constant records as well. Use the
@@ -14388,7 +14394,7 @@ impl State {
                 }
                 At::Persistent(i) => self.persistent.get_mut(&i).map(Box::as_mut),
             };
-            let cacheable = cfg!(not(feature = "diagnostics")) && single_table_stage && picks.is_empty();
+            let cacheable = cfg!(not(feature = "diagnostics")) && picks.is_empty();
             let mut cached_own = None;
             let mut rebuilt = None;
             let stood;
@@ -14404,7 +14410,8 @@ impl State {
                 && built.writes == writes
                 && built.reuse_standing(now, reads, reach, persistent, &table_plan.half_dwords, |chunk, offset| {
                     if cacheable {
-                        cached_own = self.own_table_cache.get(&(chunk, offset, table_plan_ptr)).map(|v| v.place);
+                        let key = (chunk, offset, table_plan_ptr);
+                        cached_own = self.own_table_cache.get(&key).map(|v| (key, v.place));
                     }
                     cached_own.is_some()
                 })
@@ -14445,8 +14452,9 @@ impl State {
             let takes_slots = stood.is_some() && reads.needs_byte_views(&built.bytes);
             let pack_shifts = stood.is_some() && t.host.packed_shifts && !built.shifted.is_empty();
             if cached_own.is_none() && (takes_slots || pack_shifts) && cacheable && twins.is_empty() && reach as usize <= len {
-                cached_own = self.own_table_cache.get(&(b_chunk, b_offset, table_plan_ptr))
-                    .and_then(|v| v.matching(built));
+                let key = (b_chunk, b_offset, table_plan_ptr);
+                cached_own = self.own_table_cache.get(&key)
+                    .and_then(|v| v.matching(built).map(|place| (key, place)));
             }
             if takes_slots && cached_own.is_none() {
                 viewed.extend(built.bytes.iter().filter_map(|&k| {
@@ -14562,7 +14570,6 @@ impl State {
                 })?;
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
                 if cfg!(not(feature = "diagnostics"))
-                    && single_table_stage
                     && twins.is_empty()
                     && (!viewed.is_empty() || pack_shifts)
                     && picks.is_empty()
@@ -14573,7 +14580,7 @@ impl State {
                     } else {
                         viewed.iter().map(|&(_, _, i)| (i, snapshot.entries[i])).collect()
                     };
-                    last_own = Some(((b_chunk, b_offset, table_plan_ptr), records));
+                    pending_owns.push((starts.len() - 1, (b_chunk, b_offset, table_plan_ptr), records));
                 }
             }
             // Diagnostics: the constant views in the heap view this stage
@@ -14585,6 +14592,7 @@ impl State {
                     let word = match placed.source {
                         Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
                         Source::Own(start) => words[start..start + placed.len].get(k).copied(),
+                        Source::CachedOwn(key) => self.own_table_cache.get(&key).and_then(|v| v.words.get(k).copied()),
                     };
                     if !word.is_some_and(|w| w & larp_shader::emit::CONSTANTS_IN_HEAP != 0) {
                         continue;
@@ -14619,13 +14627,6 @@ impl State {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
                 }
             }
-            if cfg!(not(feature = "diagnostics"))
-                && starts.len() == 1
-                && let Some((key, records)) = last_own
-            {
-                let place = (starts[0].chunk, starts[0].offset, starts[0].len);
-                self.own_table_cache.insert(key, OwnPlacement { place, records });
-            }
         }
         bind_prof::note_tl(prof, 8, t_wput);
         let _tl_conv = bind_prof::TlSpan::new(prof, 9);
@@ -14656,6 +14657,7 @@ impl State {
                         let from: &[u32] = match p.source {
                             Source::Table(table) => &self.built_ref(compute, table).words,
                             Source::Own(start) => &words[start..start + p.len],
+                            Source::CachedOwn(key) => &self.own_table_cache[&key].words,
                         };
                         // SAFETY: room for `away` words at `to`, of the list's
                         // scratch memory, which nothing else writes; `at` and
@@ -14667,6 +14669,10 @@ impl State {
                         let built = self.built_mut(compute, table);
                         (built.chunk, built.offset) = (p.chunk, p.offset);
                         crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                    } else if let Source::CachedOwn(key) = p.source
+                        && let Some(entry) = self.own_table_cache.get_mut(&key)
+                    {
+                        entry.place = (p.chunk, p.offset, p.len);
                     }
                     at += p.len;
                 }
@@ -14674,6 +14680,16 @@ impl State {
             }
             starts.iter().all(|p| p.chunk == target)
         };
+        if cfg!(not(feature = "diagnostics")) && all_in_target && !pending_owns.is_empty() {
+            for (idx, key, records) in pending_owns {
+                let p = &starts[idx];
+                if let Source::Own(start) = p.source {
+                    let place = (p.chunk, p.offset, p.len);
+                    let own_words = words[start..start + p.len].into();
+                    self.own_table_cache.insert(key, OwnPlacement { place, records, words: own_words });
+                }
+            }
+        }
         // Diagnostics: the lists' slots that show a destroyed object
         // (`crate::shows`).
         #[cfg(feature = "diagnostics")]
@@ -14682,6 +14698,7 @@ impl State {
                 let list_words: &[u32] = match p.source {
                     Source::Table(table) => &self.built_ref(compute, table).words,
                     Source::Own(start) => &words[start..start + p.len],
+                    Source::CachedOwn(key) => &self.own_table_cache[&key].words,
                 };
                 crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
             }
@@ -17354,14 +17371,14 @@ impl Built {
         at: At,
         reach: u32,
         needs_own: bool,
-        cached_own: Option<(usize, u64, usize)>,
+        cached_own: Option<((usize, u64, usize), (usize, u64, usize))>,
     ) -> Option<Placed> {
-        let (chunk, offset, len) = match cached_own {
-            Some(place) => place,
-            None if !needs_own && reach as usize <= self.words.len() => (self.chunk, self.offset, self.words.len()),
+        let (source, (chunk, offset, len)) = match cached_own {
+            Some((key, place)) => (Source::CachedOwn(key), place),
+            None if !needs_own && reach as usize <= self.words.len() => (Source::Table(at), (self.chunk, self.offset, self.words.len())),
             None => return None,
         };
-        Some(Placed { slot, source: Source::Table(at), len, chunk, offset })
+        Some(Placed { slot, source, len, chunk, offset })
     }
 
     /// Reuse a standing list only when this stage needs no guarded records
@@ -20410,7 +20427,11 @@ mod tests {
         let (mut b, _, _) = transient_fixture();
         let word = larp_shader::emit::BYTES_IN_HEAP | 12;
         b.words[1] = word;
-        let view = OwnPlacement { place: (9, 128, 2), records: Box::new([(1, b.records[1])]) };
+        let view = OwnPlacement {
+            place: (9, 128, 2),
+            records: Box::new([(1, b.records[1])]),
+            words: Box::new([13, word]),
+        };
         assert_eq!(view.matching(&b), Some(view.place));
         b.records[0][2] += 1;
         assert_eq!(view.matching(&b), Some(view.place));
@@ -23611,11 +23632,41 @@ mod promoted_stage_cache_tests {
     }
 
     #[test]
+    fn cached_own_placement_preserves_custom_words_and_tracks_key() {
+        let built = Built {
+            made: true,
+            words: vec![11, 22],
+            chunk: 7,
+            offset: 96,
+            ..Default::default()
+        };
+        let key = (7usize, 96u64, 0xCAFEusize);
+        let place = (9usize, 128u64, 2usize);
+        let mut own = OwnPlacement {
+            place,
+            records: Box::new([]),
+            words: Box::new([11, 999]),
+        };
+        let placed = built.placement(4, At::Slot(4), 2, true, Some((key, own.place))).unwrap();
+        assert!(matches!(placed.source, Source::CachedOwn(k) if k == key));
+        assert_eq!((placed.slot, placed.chunk, placed.offset, placed.len), (4, 9, 128, 2));
+        assert_eq!(&*own.words, &[11, 999]);
+        // Simulate converge relocating the cached own placement into chunk 12.
+        if let Source::CachedOwn(k) = placed.source {
+            assert_eq!(k, key);
+            own.place = (12, 256, 2);
+        }
+        let moved = built.placement(4, At::Slot(4), 2, true, Some((key, own.place))).unwrap();
+        assert_eq!((moved.chunk, moved.offset, moved.len), (12, 256, 2));
+        assert_eq!(&*own.words, &[11, 999]);
+    }
+
+    #[test]
     fn own_and_byte_view_caches_expire_on_list_or_epoch_change() {
         let mut state = State::default();
         let byte_key = (7usize, [1, 2, 3, 4], 0u8);
         let own_key = (0xBEEFusize, 64u64, 0xCAFEusize);
-        let placement = |offset| OwnPlacement { place: (0xBEEF, offset, 8), records: Box::new([]) };
+        let placement = |offset| OwnPlacement { place: (0xBEEF, offset, 8), records: Box::new([]), words: Box::new([]) };
 
         state.prepare_own_and_byte_caches((10, 1), 3, 5);
         state.byte_views.insert(byte_key, 20);
@@ -23666,7 +23717,7 @@ mod promoted_stage_cache_tests {
         state.last_list_view = (heap_key, 0xDEAD, 42);
         state.host_views.insert(shown, 103);
         state.byte_views.insert((heap_key, [9; 4], 0), 12);
-        state.own_table_cache.insert((0xDEAD, 0, 1), OwnPlacement { place: (0xDEAD, 64, 4), records: Box::new([]) });
+        state.own_table_cache.insert((0xDEAD, 0, 1), OwnPlacement { place: (0xDEAD, 64, 4), records: Box::new([]), words: Box::new([]) });
         state.fed_table_srv_cache.insert((heap_key, 0x2000, 32), 13, 0, false);
         state.table_srv_slot_cache.insert((heap_key, 1, 2, 3), PromotedTableSlot::buffer(14, 0));
         state.cbv_gpu_cache.insert((0x3000, 16), CachedCbv { gpu: 0x9000, epoch: 1, fill: None });
