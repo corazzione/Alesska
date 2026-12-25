@@ -3431,7 +3431,13 @@ fn threads() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
         let explicit = std::env::var("LARP_THIN_THREADS").ok().and_then(|s| s.trim().parse().ok());
-        threads_for(translator_logical(), STREAM_TOPOLOGY.get().map_or(0, |t| t.0), explicit, cap_16t())
+        let logical = translator_logical();
+        let base = threads_for(logical, STREAM_TOPOLOGY.get().map_or(0, |t| t.0), explicit, cap_16t());
+        if explicit.is_none() && crate::host::ccd_split_active() && logical >= 12 {
+            base.max(8)
+        } else {
+            base
+        }
     })
 }
 

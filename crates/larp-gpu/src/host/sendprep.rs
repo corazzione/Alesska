@@ -36,8 +36,13 @@ fn min_weight() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| {
-                let logical = crate::host::effective_frame_threads();
-                if logical <= 16 { 512 } else { 256 }
+                if crate::host::ccd_split_active() {
+                    128
+                } else if crate::host::effective_frame_threads() <= 16 {
+                    512
+                } else {
+                    256
+                }
             })
     })
 }
@@ -48,7 +53,7 @@ fn split_max_inflight() -> u64 {
         std::env::var("LARP_SEND_AS_PREPARED_MAX_INFLIGHT")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(2)
+            .unwrap_or_else(|| if crate::host::ccd_split_active() { 3 } else { 2 })
     })
 }
 
@@ -104,7 +109,9 @@ fn name(m: u8) -> &'static str {
 fn parts() -> usize {
     static PARTS: OnceLock<usize> = OnceLock::new();
     *PARTS.get_or_init(|| {
-        let default = if crate::host::effective_frame_threads() <= 12 {
+        let default = if crate::host::ccd_split_active() {
+            3usize
+        } else if crate::host::effective_frame_threads() <= 12 {
             2usize
         } else {
             3usize

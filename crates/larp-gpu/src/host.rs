@@ -3459,6 +3459,17 @@ pub fn set_frame_threads(count: usize) {
     FRAME_THREADS.store(count, Ordering::Relaxed);
 }
 
+static CCD_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether symmetric dual-CCD split pins title and layer threads to separate L3 domains.
+pub fn set_ccd_split(active: bool) {
+    CCD_SPLIT.store(active, Ordering::Release);
+}
+
+pub(crate) fn ccd_split_active() -> bool {
+    CCD_SPLIT.load(Ordering::Acquire)
+}
+
 /// Effective logical processor count for title/frame threads (`<=12T` guards use
 /// this so 6P+8E hybrid CPUs pinned to 12 P-core threads get 6-core protections).
 pub(crate) fn effective_frame_threads() -> usize {

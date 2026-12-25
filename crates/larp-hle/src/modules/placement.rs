@@ -322,6 +322,7 @@ pub fn start() {
     if let Some(mask) = p.bound {
         let layer_threads = p.layer.unwrap_or(mask).count_ones() as usize;
         larp_gpu::set_frame_threads(layer_threads);
+        larp_gpu::set_ccd_split(p.layer.is_some());
         larp_gpu::on_frame_thread(frame_thread);
         if background_ecores_mask().is_some() {
             larp_gpu::on_background_thread(bind_background_ecores);
