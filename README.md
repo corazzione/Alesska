@@ -14,14 +14,14 @@
 <p align="center">
   <a href="https://git.gtahub.pk/Corazzione/Alesska/releases"><img alt="Release" src="https://img.shields.io/badge/release-v1.0.0-8B5CF6?style=flat-square" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20x64-151221?style=flat-square&amp;labelColor=302A40" />
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-GPL--3.0--or--later-67E8F9?style=flat-square&amp;labelColor=151221" /></a>
+  <a href="https://git.gtahub.pk/Corazzione/Alesska/src/branch/main/LICENSE"><img alt="License" src="https://img.shields.io/badge/license-GPL--3.0--or--later-67E8F9?style=flat-square&amp;labelColor=151221" /></a>
   <a href="https://ko-fi.com/corazoniv"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/Ko--fi-corazoniv-FF5A16?style=flat-square&amp;labelColor=151221" /></a>
 </p>
 
 <p align="center">
-  <a href="README.pt-BR.md">Português (Brasil)</a> ·
-  <a href="CREDITS.md">Credits</a> ·
-  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="https://git.gtahub.pk/Corazzione/Alesska/src/branch/main/docs/README.pt-BR.md">Português (Brasil)</a> ·
+  <a href="https://git.gtahub.pk/Corazzione/Alesska/src/branch/main/CREDITS.md">Credits</a> ·
+  <a href="https://git.gtahub.pk/Corazzione/Alesska/src/branch/main/CHANGELOG.md">Changelog</a> ·
   <a href="https://git.gtahub.pk/Corazzione/Alesska/releases">Releases</a> ·
   <a href="https://git.gtahub.pk/Corazzione/Alesska/issues">Issues</a> ·
   <a href="https://ko-fi.com/corazoniv">Ko-fi</a>
