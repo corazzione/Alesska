@@ -2294,13 +2294,18 @@ mod tests {
 
     #[test]
     fn p78_split_is_opt_in_by_default() {
-        assert!(!default_off(None));
+        assert!(!parse_p78_split(None, false));
+        assert!(!parse_p78_split(Some(""), false));
         for on in ["1", "true", "ON", " yes "] {
-            assert!(default_off(Some(on)), "{on}");
+            assert!(parse_p78_split(Some(on), false), "{on}");
+            assert!(parse_p78_split(Some(on), true), "{on}");
         }
-        for off in ["0", "false", "off", "no", ""] {
-            assert!(!default_off(Some(off)), "{off}");
+        for off in ["0", "false", "OFF", " no "] {
+            assert!(!parse_p78_split(Some(off), false), "{off}");
+            assert!(!parse_p78_split(Some(off), true), "{off}");
         }
+        assert!(parse_p78_split(None, true));
+        assert!(parse_p78_split(Some(""), true));
     }
 
     #[test]
@@ -4929,11 +4934,22 @@ fn p11_split_enabled() -> bool {
     *ON.get_or_init(|| default_on(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
 }
 
+fn parse_p78_split(val: Option<&str>, ccd_split: bool) -> bool {
+    match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "on" | "yes") => true,
+        Some("0" | "false" | "off" | "no") => false,
+        _ => ccd_split,
+    }
+}
+
 fn p78_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    // Opt-in (`LARP_P78_SPLIT=1`) until Stage-1 (`0x3261fd0`) parallelization
-    // and FG collision A/B validation justify enabling by default.
-    *ON.get_or_init(|| default_off(std::env::var("LARP_P78_SPLIT").ok().as_deref()))
+    *ON.get_or_init(|| {
+        let ccd = larp_hle::modules::placement::ccd_split_active();
+        let on = parse_p78_split(std::env::var("LARP_P78_SPLIT").ok().as_deref(), ccd);
+        tracing::info!("perf: subrender P78 split (LARP_P78_SPLIT) on={on} (ccd_split={ccd})");
+        on
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
