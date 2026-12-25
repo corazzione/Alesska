@@ -15201,7 +15201,7 @@ impl State {
                 // entries even if no single slots remain for a full rebuild.
                 let entry = state.list_entry(list, title(k), host, heap_key, staged_here, entry_kind(e), true, None, decoded)?;
                 changed |= built.resolve_deferred(i, k, &entry);
-            } else if let Some(lasts) = state.read_entry(list, staged_here, built.words[k as usize], decoded, entry_kind(e)).ok()? {
+            } else if let Some(lasts) = state.read_entry(list, host, staged_here, built.words[k as usize], decoded, entry_kind(e)).ok()? {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.lasts_mask |= 1u8 << (lasts as u8);
                 built.owed -= 1;
@@ -15344,30 +15344,50 @@ impl State {
             return Ok(Some(lasts));
         }
         if let Some(DecodedRecord::Staged(r)) = record
-            && let Some(q) = stage::quick(&r)
-            && q.index == word
             && let Some((base, slots)) = staged_here
-            && let Some(n) = stage::numbered_in(base, slots, word)
         {
-            debug_assert!(!q.carried || !q.texture, "only buffer slots are carried directly");
-            if self.seen.named.test(n)
-                && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
-            {
-                #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, &r, !q.texture);
-                count_view(Sight::Repeat);
-                return Ok(Some(lasts));
-            }
-            if let Some(taken) = stage::find(&r, &self.live)
-                && taken.index() == word
-            {
-                return Ok(match readable(list, kind, taken.view(), Some(&taken))? {
-                    Some(steady) if self.seen.named.test(n) => {
-                        self.seen.made_ready(list, n, steady);
-                        Some(steady.lasts())
+            match stage::probe_or_find(
+                &r,
+                &self.live,
+                word,
+                |idx| host.slot_meta(idx),
+                |q| {
+                    debug_assert!(!q.carried || !q.texture, "only buffer slots are carried directly");
+                    let n = stage::numbered_in(base, slots, word)?;
+                    if !self.seen.named.test(n) {
+                        return None;
                     }
-                    _ => None,
-                });
+                    let lasts = self.seen.ready(list, n, kind, q.texture)?;
+                    Some((q, lasts))
+                },
+            ) {
+                stage::ProbeOrFind::Quick((q, lasts)) => {
+                    if self.staged_memo.enabled {
+                        self.staged_memo.insert(&r, q.index, q.texture, q.shape, q.shift);
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    self.repeat_checked(list, &r, !q.texture);
+                    count_view(Sight::Repeat);
+                    return Ok(Some(lasts));
+                }
+                stage::ProbeOrFind::Found { taken, shape, shift, texture } => {
+                    let n = stage::numbered_in(base, slots, word);
+                    #[cfg(feature = "diagnostics")]
+                    let why_zero = taken.why() == 0;
+                    #[cfg(not(feature = "diagnostics"))]
+                    let why_zero = true;
+                    if self.staged_memo.enabled && n.is_some() && why_zero {
+                        self.staged_memo.insert(&r, word, texture, shape, shift);
+                    }
+                    return Ok(match readable(list, kind, taken.view(), Some(&taken))? {
+                        Some(steady) if n.is_some_and(|n| self.seen.named.test(n)) => {
+                            self.seen.made_ready(list, n.unwrap(), steady);
+                            Some(steady.lasts())
+                        }
+                        _ => None,
+                    });
+                }
+                stage::ProbeOrFind::None => {}
             }
         }
         Ok(match decoded_view(record) {
@@ -15781,7 +15801,7 @@ impl State {
                         && why == 0
                     {
                         self.seen.made_ready(list, n, steady);
-                        ready = self.seen.ready(list, n, kind, texture);
+                        ready = self.seen.ready_synced(n, kind, texture);
                     }
                     count(staged_kind);
                     as_constants();

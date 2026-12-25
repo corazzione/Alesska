@@ -2118,6 +2118,133 @@ pub(crate) fn probe_or_take<R>(
     }
 }
 
+pub(crate) enum ProbeOrFind<R> {
+    Quick(R),
+    Found { taken: Taken, shape: u8, shift: u8, texture: bool },
+    None,
+}
+
+/// Read-only counterpart to [`probe_or_take`]: validates that the staged view
+/// already answers with `word` in a single seqlock snapshot and never creates
+/// a view.
+#[inline]
+pub(crate) fn probe_or_find<R>(
+    r: &Record,
+    live: &Live,
+    word: u32,
+    slot_meta_of: impl Fn(u32) -> (u8, u8),
+    try_quick: impl FnOnce(QuickMeta) -> Option<R>,
+) -> ProbeOrFind<R> {
+    debug_assert!(live.serial() != 0, "a staged view looked up for a list not live");
+    if !quick_meta_enabled() {
+        return match find(r, live) {
+            Some(taken) if taken.index() == word => {
+                let (shape, shift) = slot_meta_of(word);
+                ProbeOrFind::Found { texture: taken.is_texture(), taken, shape, shift }
+            }
+            _ => ProbeOrFind::None,
+        };
+    }
+    match r.generation >> KIND_SHIFT {
+        0 => {
+            if let Some(e) = entry_made(r.i)
+                && let Some((key, meta, kept)) = e.snapshot(r.generation, None)
+                && !kept.is_null()
+            {
+                let index = key as u32;
+                if index != word {
+                    return ProbeOrFind::None;
+                }
+                let texture = (key >> 32) as u32 & TEXTURE != 0;
+                let shape = meta as u8;
+                let shift = (meta >> 8) as u8;
+                let has_why = meta & HAS_WHY != 0;
+                if !has_why
+                    && let Some(done) = try_quick(QuickMeta { index, texture, carried: false, shape, shift })
+                {
+                    return ProbeOrFind::Quick(done);
+                }
+                touch(&e.used, now());
+                return ProbeOrFind::Found {
+                    taken: Taken { shows: Shows::Kept(kept), found: Found::Table, made: false },
+                    shape,
+                    shift,
+                    texture,
+                };
+            }
+            ProbeOrFind::None
+        }
+        PLACED | MIP if r.carried[3] == ENTRY => {
+            let resolved = carried_entry(r);
+            if let Some((i, generation)) = resolved
+                && let Some(e) = PLACED_TABLE.made(i)
+                && let Some((key, meta, kept)) =
+                    e.snapshot(generation, Some(u64::from(r.generation) << 32 | u64::from(r.i)))
+                && !kept.is_null()
+            {
+                let index = key as u32;
+                if index != word {
+                    return ProbeOrFind::None;
+                }
+                let texture = (key >> 32) as u32 & TEXTURE != 0;
+                let shape = meta as u8;
+                let shift = (meta >> 8) as u8;
+                let has_why = meta & HAS_WHY != 0;
+                if !has_why
+                    && let Some(done) = try_quick(QuickMeta { index, texture, carried: false, shape, shift })
+                {
+                    return ProbeOrFind::Quick(done);
+                }
+                touch(&e.used, now());
+                return ProbeOrFind::Found {
+                    taken: Taken { shows: Shows::Kept(kept), found: Found::Table, made: false },
+                    shape,
+                    shift,
+                    texture,
+                };
+            }
+            match take_entry_with(r, resolved, false) {
+                Got::Staged(taken) if taken.index() == word => {
+                    let (shape, shift) = slot_meta_of(word);
+                    ProbeOrFind::Found { texture: taken.is_texture(), taken, shape, shift }
+                }
+                _ => ProbeOrFind::None,
+            }
+        }
+        PLACED => {
+            if let Some(c) = carried(r)
+                && c.index == word
+            {
+                let (shape, shift) = slot_meta_of(c.index);
+                #[cfg(not(feature = "diagnostics"))]
+                if let Some(done) =
+                    try_quick(QuickMeta { index: c.index, texture: false, carried: true, shape, shift })
+                {
+                    return ProbeOrFind::Quick(done);
+                }
+                if let Some(taken) = take_carried(&c) {
+                    return ProbeOrFind::Found { taken, shape, shift, texture: false };
+                }
+            }
+            match take_entry(r, false) {
+                Got::Staged(taken) if taken.index() == word => {
+                    let (shape, shift) = slot_meta_of(word);
+                    ProbeOrFind::Found { texture: taken.is_texture(), taken, shape, shift }
+                }
+                _ => ProbeOrFind::None,
+            }
+        }
+        MIP => match take_entry(r, false) {
+            Got::Staged(taken) if taken.index() == word => {
+                let (shape, shift) = slot_meta_of(word);
+                ProbeOrFind::Found { texture: taken.is_texture(), taken, shape, shift }
+            }
+            _ => ProbeOrFind::None,
+        },
+        _ => ProbeOrFind::None,
+    }
+}
+
 /// The entry of a table's list for record `r` (no constant buffer view:
 /// those are the draw's): its staged view, found or made now, for the list
 /// `live`, which is live ([`Live::begin`]): what it gives stands until that
@@ -5064,6 +5191,65 @@ pub(super) mod tests {
             let slow_res = probe_or_take(&record, &live, |_| (0, 0), |_| Some(1u32));
             assert!(matches!(slow_res, ProbeOrTake::Slow(Got::Staged(t)) if t.index() == 77));
             e.version.fetch_add(1, Release);
+        }
+        live.end();
+    }
+
+    #[test]
+    fn probe_or_find_handles_quick_found_and_mismatch_without_making() {
+        if run_isolated("descriptor::stage::tests::probe_or_find_handles_quick_found_and_mismatch_without_making") {
+            return;
+        }
+        let view = View::Shader(2345, None);
+        let [i, generation] = crate::descriptor::words_for(view.clone());
+        let record = Record { i, generation, carried: [0; 5] };
+        let (page, e) = TABLE.entry_with_page(i).unwrap();
+        let mut live = Live::default();
+        live.begin();
+
+        // Missing entry must return None without making a view.
+        assert!(matches!(probe_or_find(&record, &live, 88, |_| (0, 0), |_| Some(1u32)), ProbeOrFind::None));
+
+        let words = u64::from(generation) << 32 | u64::from(i);
+        let mut kept = fake_kept(words, None);
+        {
+            let k = Arc::get_mut(&mut kept).unwrap();
+            k.view = view.clone();
+            k.staged.index = 88;
+            k.is_texture = true;
+        }
+        let key = u64::from(generation | TEXTURE) << 32 | 88;
+        let meta = u32::from(3u8) | (u32::from(8u8) << 8);
+        {
+            let mut held = e.kept.lock().unwrap();
+            assert!(held.replace(kept.clone()).is_none());
+            page.live.fetch_add(1, AcqRel);
+            e.publish(Arc::as_ptr(&kept).cast_mut(), kept.key, meta, key);
+        }
+        e.used.store(0, Relaxed);
+        TEST_FRAME.set(Some(60));
+
+        // Mismatched word returns None and never touches e.used.
+        assert!(matches!(probe_or_find(&record, &live, 99, |_| (0, 0), |_| Some(1u32)), ProbeOrFind::None));
+        assert_eq!(e.used.load(Relaxed), 0);
+
+        if quick_meta_enabled() {
+            let quick = probe_or_find(&record, &live, 88, |_| (0, 0), |q| {
+                assert_eq!((q.index, q.texture, q.carried, q.shape, q.shift), (88, true, false, 3, 8));
+                Some(q.index)
+            });
+            assert!(matches!(quick, ProbeOrFind::Quick(88)));
+            assert_eq!(e.used.load(Relaxed), 0);
+
+            let found = probe_or_find(&record, &live, 88, |_| (0, 0), |_| None::<u32>);
+            match found {
+                ProbeOrFind::Found { taken, shape, shift, texture } => {
+                    assert_eq!((taken.index(), shape, shift, texture), (88, 3, 8, true));
+                    assert_eq!(taken.view(), &view);
+                }
+                _ => panic!("expected ProbeOrFind::Found on quick rejection"),
+            }
+            assert_eq!(e.used.load(Relaxed), 61);
         }
         live.end();
     }
