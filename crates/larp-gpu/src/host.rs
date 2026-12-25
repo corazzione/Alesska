@@ -3975,6 +3975,25 @@ pub(crate) fn shadow_od() -> bool {
     HOST.get().and_then(|h| h.as_ref().ok()).is_some_and(|host| host.shadow_od)
 }
 
+/// The adapter's name if it is an NVIDIA card on native Windows (lmb PR #149).
+pub(crate) fn native_nvidia_name() -> Option<String> {
+    if on_wine() {
+        return None;
+    }
+    let host = HOST.get()?.as_ref().ok()?;
+    // SAFETY: plain DXGI descriptor query on live adapter.
+    let desc = unsafe { host.adapter.as_ref()?.GetDesc1() }.ok()?;
+    if desc.VendorId != 0x10de {
+        return None;
+    }
+    let len = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    Some(String::from_utf16_lossy(&desc.Description[..len]))
+}
+
 fn adapter_luid(desc: &DXGI_ADAPTER_DESC1) -> String {
     format!("{:08x}:{:08x}", desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart)
 }

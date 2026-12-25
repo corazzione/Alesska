@@ -132,15 +132,34 @@ pub(crate) fn for_kind(kind: u32) -> usize {
     if kind == 2 && !one() { COMPUTE } else { GRAPHICS }
 }
 
-/// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
-/// the graphics host queue too, in the order they are submitted, to tell
-/// whether a fault needs the two queues.
+/// `LARP_ONE_QUEUE`: `1` runs the title's compute queues' submissions on the
+/// graphics host queue; `0` keeps the second queue. Unset/`auto` defaults to
+/// one queue on GeForce RTX 30 cards (lmb PR #149: +~5% fps on a 3060 Ti).
+fn parse_one_queue(value: Option<&str>, auto: bool) -> bool {
+    match value.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => auto,
+    }
+}
+
+fn one_by_default(card: Option<&str>) -> bool {
+    card.is_some_and(|card| card.to_ascii_uppercase().contains("GEFORCE RTX 30"))
+}
+
 fn one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_ONE_QUEUE").is_some_and(|v| v == "1");
+        let card = crate::host::native_nvidia_name();
+        let raw = std::env::var("LARP_ONE_QUEUE").ok();
+        let auto = one_by_default(card.as_deref());
+        let on = parse_one_queue(raw.as_deref(), auto);
         if on {
-            tracing::info!("host queues: one (LARP_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
+            tracing::info!(
+                card = card.as_deref().unwrap_or(""),
+                auto,
+                "host queues: one (LARP_ONE_QUEUE); the title's compute queues' submissions run on the graphics host queue"
+            );
         }
         on
     })
