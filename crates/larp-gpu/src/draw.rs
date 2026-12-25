@@ -294,6 +294,33 @@ mod bind_prof {
     static CYCLES: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
     static EI_KIND_COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     static EI_KIND_CYCLES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    const TL_BUCKETS: usize = 10;
+    const TL_NAMES: [&str; TL_BUCKETS] = [
+        "tl_reuse_check",
+        "tl_entries",
+        "tl_capture",
+        "tl_trans_cache",
+        "tl_build_loop",
+        "tl_build_put",
+        "tl_retake_owed",
+        "tl_own_view",
+        "tl_words_put",
+        "tl_converge",
+    ];
+    const TL_EV_COUNT: usize = 8;
+    const TL_EV_NAMES: [&str; TL_EV_COUNT] = [
+        "reuse_hit",
+        "stand_already",
+        "trans_hit",
+        "carry_hit",
+        "full_build",
+        "over32",
+        "multi_tbl",
+        "own_built",
+    ];
+    static TL_COUNT: [AtomicU64; TL_BUCKETS] = [const { AtomicU64::new(0) }; TL_BUCKETS];
+    static TL_CYCLES: [AtomicU64; TL_BUCKETS] = [const { AtomicU64::new(0) }; TL_BUCKETS];
+    static TL_EV: [AtomicU64; TL_EV_COUNT] = [const { AtomicU64::new(0) }; TL_EV_COUNT];
     static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
     static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
 
@@ -325,6 +352,40 @@ mod bind_prof {
         let dt = rdtsc().saturating_sub(t0);
         COUNT[bucket].fetch_add(1, Relaxed);
         CYCLES[bucket].fetch_add(dt, Relaxed);
+    }
+
+    #[inline(always)]
+    pub(super) fn note_tl(prof: bool, bucket: usize, t0: u64) {
+        if !prof {
+            return;
+        }
+        let dt = rdtsc().saturating_sub(t0);
+        TL_COUNT[bucket].fetch_add(1, Relaxed);
+        TL_CYCLES[bucket].fetch_add(dt, Relaxed);
+    }
+
+    #[inline(always)]
+    pub(super) fn inc_tl_ev(prof: bool, idx: usize) {
+        if !prof {
+            return;
+        }
+        TL_EV[idx].fetch_add(1, Relaxed);
+    }
+
+    pub(super) struct TlSpan(bool, usize, u64);
+
+    impl TlSpan {
+        #[inline(always)]
+        pub(super) fn new(prof: bool, bucket: usize) -> Self {
+            Self(prof, bucket, if prof { rdtsc() } else { 0 })
+        }
+    }
+
+    impl Drop for TlSpan {
+        #[inline(always)]
+        fn drop(&mut self) {
+            note_tl(self.0, self.1, self.2);
+        }
     }
 
     #[inline(always)]
@@ -406,6 +467,44 @@ mod bind_prof {
                 let _ = write!(parts, "{name}={pct:.1}%(n={cnt},cyc/op={avg})");
             }
             tracing::info!("EI_KIND_PROF (5s): total_Mcyc={:.1} calls={} [{}]", ei_cyc as f64 / 1e6, ei_cnt, parts);
+        }
+        let mut tl_rows: Vec<(&'static str, u64, u64)> = Vec::with_capacity(TL_BUCKETS);
+        let mut tl_cyc = 0u64;
+        for i in 0..TL_BUCKETS {
+            let cyc = TL_CYCLES[i].swap(0, Relaxed);
+            let cnt = TL_COUNT[i].swap(0, Relaxed);
+            if cnt > 0 || cyc > 0 {
+                tl_cyc = tl_cyc.saturating_add(cyc);
+                tl_rows.push((TL_NAMES[i], cnt, cyc));
+            }
+        }
+        if tl_cyc > 0 {
+            tl_rows.sort_by(|a, b| b.2.cmp(&a.2));
+            let mut parts = String::new();
+            for (name, cnt, cyc) in tl_rows {
+                let pct = 100.0 * cyc as f64 / tl_cyc.max(1) as f64;
+                let avg = cyc / cnt.max(1);
+                if !parts.is_empty() {
+                    parts.push(' ');
+                }
+                use std::fmt::Write;
+                let _ = write!(parts, "{name}={pct:.1}%(n={cnt},cyc/op={avg})");
+            }
+            tracing::info!("TL_PROF (5s): total_Mcyc={:.1} [{}]", tl_cyc as f64 / 1e6, parts);
+        }
+        let ev: [u64; TL_EV_COUNT] = std::array::from_fn(|i| TL_EV[i].swap(0, Relaxed));
+        if ev.iter().any(|&v| v > 0) {
+            tracing::info!(
+                "TL_EV (5s): {}={} {}={} {}={} {}={} {}={} {}={} {}={} {}={}",
+                TL_EV_NAMES[0], ev[0],
+                TL_EV_NAMES[1], ev[1],
+                TL_EV_NAMES[2], ev[2],
+                TL_EV_NAMES[3], ev[3],
+                TL_EV_NAMES[4], ev[4],
+                TL_EV_NAMES[5], ev[5],
+                TL_EV_NAMES[6], ev[6],
+                TL_EV_NAMES[7], ev[7],
+            );
         }
     }
 }
@@ -14203,6 +14302,10 @@ impl State {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
         let mut last_own = None;
+        let prof = bind_prof::enabled();
+        if prof && plan.tables.len() > 1 {
+            bind_prof::inc_tl_ev(prof, 6);
+        }
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -14290,6 +14393,7 @@ impl State {
             let mut rebuilt = None;
             let stood;
             let captured;
+            let t_tl = if prof { bind_prof::rdtsc() } else { 0 };
             let built: &Built = if let Some(built) = existing
                 && !check_constants
                 && built.made
@@ -14305,10 +14409,13 @@ impl State {
                     cached_own.is_some()
                 })
             {
+                bind_prof::note_tl(prof, 0, t_tl);
+                bind_prof::inc_tl_ev(prof, 0);
                 stood = Some(());
                 captured = false;
                 built
             } else {
+                bind_prof::note_tl(prof, 0, t_tl);
                 captured = true;
                 let lent = self.lent.take().unwrap_or_default();
                 let mut built = std::mem::replace(self.built_mut(compute, at), lent);
@@ -14322,6 +14429,7 @@ impl State {
             };
             // Extract standing-list metadata directly from `built` before
             // putting it back, avoiding a redundant third `built_ref` lookup.
+            let _tl_own = bind_prof::TlSpan::new(prof, 7);
             let len = built.words.len();
             let (b_chunk, b_offset, b_count) = (built.chunk, built.offset, built.count);
             twins.clear();
@@ -14377,6 +14485,9 @@ impl State {
             }
             let needs_own = !twins.is_empty() || !viewed.is_empty() || pack_shifts;
             let placed = built.placement(slot, at, reach, needs_own, cached_own);
+            if placed.is_none() {
+                bind_prof::inc_tl_ev(prof, 7);
+            }
             let own_start = if stood.is_some() && placed.is_none() {
                 let start = words.len();
                 words.extend_from_slice(&built.words);
@@ -14500,6 +14611,7 @@ impl State {
             starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
         }
         // The stage's own lists, together.
+        let t_wput = if prof { bind_prof::rdtsc() } else { 0 };
         if !words.is_empty() {
             let (chunk, offset) = self.put(list, heap_key, host, words)?;
             for p in starts.iter_mut() {
@@ -14515,6 +14627,8 @@ impl State {
                 self.own_table_cache.insert(key, OwnPlacement { place, records });
             }
         }
+        bind_prof::note_tl(prof, 8, t_wput);
+        let _tl_conv = bind_prof::TlSpan::new(prof, 9);
         // One chunk: converge lists that span multiple scratch chunks into a
         // single chunk, preferring the active slab or active scratch chunk so
         // tables already there are not copied onto themselves. Three rounds at
@@ -14627,6 +14741,7 @@ impl State {
         inputs: &mut ResolveOnce,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
+        let prof = bind_prof::enabled();
         let in_heap = view_records_in(heap, table);
         // The unlocked fast-path count could have changed while waiting
         // for the last rewrite. Pair the count with the records under the
@@ -14641,8 +14756,12 @@ impl State {
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
+        if stands {
+            bind_prof::inc_tl_ev(prof, 1);
+        }
         let prior = !stands && std::mem::take(&mut built.prior);
         let mut shape = None;
+        let t_ent = if prof { bind_prof::rdtsc() } else { 0 };
         let count = if stands {
             built.count
         } else {
@@ -14663,6 +14782,7 @@ impl State {
                 tablefill::entries(described, &mut built.entries)?
             }
         };
+        bind_prof::note_tl(prof, 1, t_ent);
         if !stands && inputs.scope.is_some() && matches!(described, Described::Transient(_)) {
             if shape.is_some() {
                 // Consumed only after stand and the entire stage list succeed.
@@ -14676,8 +14796,10 @@ impl State {
         // unchecked layout batch when the entire new layout fits.
         let all_in_heap = count <= in_heap;
         let all = !stands || built.counts.moved != now.moved || cfg!(feature = "diagnostics");
+        let t_cap = if prof { bind_prof::rdtsc() } else { 0 };
         snapshot.capture(built, all_in_heap.then_some(table), all, built.counts.dirty_mask(now), reads, halves,
             |k| table_handle(table, in_heap, k));
+        bind_prof::note_tl(prof, 2, t_cap);
         // No driver calls, staging, residency waits or scratch uploads under
         // the rewrite lock. Live still protects the staged slots we resolve.
         drop(guard);
@@ -14694,8 +14816,12 @@ impl State {
         let revision = (scope.seq, scope.published);
         let mut insert = None;
         let mut hit = false;
+        let t_tc = if prof { bind_prof::rdtsc() } else { 0 };
         if !stands && let Described::Transient(layout) = described {
             let mode = self.flags.transient_mode;
+            if prof && (count > TRANSIENT_MAX_SLOTS || built.entries.len() > TRANSIENT_MAX_ENTRIES) {
+                bind_prof::inc_tl_ev(prof, 5);
+            }
             if !matches!(mode, TransientMode::Off) && all_in_heap && scope.moved == now.moved
                 && count <= TRANSIENT_MAX_SLOTS && (1..=TRANSIENT_MAX_ENTRIES).contains(&built.entries.len())
                 && let Some((base, slots)) = staged_here
@@ -14706,6 +14832,7 @@ impl State {
                     hash, layout, count, &built.entries, &snapshot.entries, (base, slots),
                 ) {
                     hit = true;
+                    bind_prof::inc_tl_ev(prof, 2);
                     if matches!(mode, TransientMode::Reuse) {
                         saved.restore_into(built, host.title_null());
                         built.check_transient_reads(reads, |word, kind, texture| {
@@ -14726,6 +14853,7 @@ impl State {
                 hit = false;
             }
         }
+        bind_prof::note_tl(prof, 3, t_tc);
         if !stands && !hit {
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
@@ -14796,6 +14924,8 @@ impl State {
             }
             #[cfg(target_arch = "x86_64")]
             let prefetch = self.flags.stand_prefetch && staged_here.is_some();
+            bind_prof::inc_tl_ev(prof, if from_before { 3 } else { 4 });
+            let t_bl = if prof { bind_prof::rdtsc() } else { 0 };
             for i in 0..built.entries.len() {
                 #[cfg(target_arch = "x86_64")]
                 if prefetch {
@@ -14867,6 +14997,8 @@ impl State {
                 }
                 built.note_owed(k, entry.owed, entry.lasts, &mut lasts_mask);
             }
+            bind_prof::note_tl(prof, 4, t_bl);
+            let t_bp = if prof { bind_prof::rdtsc() } else { 0 };
             if !from_before && layout != 0 {
                 if shape.is_some() && built.bytes.is_empty() {
                     // No private byte views or halves will consume the
@@ -14905,8 +15037,10 @@ impl State {
                 self.count_transient(slot, built, from_before, reads);
             }
             if !from_before {
+                bind_prof::note_tl(prof, 5, t_bp);
                 return Some(());
             }
+            bind_prof::note_tl(prof, 5, t_bp);
             tablefill::add(N::Carries, 1);
             tablefill::add(N::Carried, carried);
             tablefill::add(N::CarriesInPlace, u64::from(!changed));
@@ -14914,6 +15048,7 @@ impl State {
             // as a standing list's; not that of the entries found anew,
             // whose work this build did.)
         }
+        let _tl_ro = bind_prof::TlSpan::new(prof, 6);
         if built.counts.moved != now.moved {
             // Taken again by the function that built it: a word that changed
             // (a staged view's slot moved) is written with the rest anew, as
