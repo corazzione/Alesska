@@ -267,6 +267,7 @@ pub(crate) struct Host {
     /// last ([`Host::copies_behind_tiles`]). Both under the submission lock.
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
+    tiles_for_copy: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
@@ -4722,6 +4723,7 @@ fn create(
             copy_waited: Mutex::new([0; 2]),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
+            tiles_for_copy: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
             event,
             rtv_size,
@@ -5524,7 +5526,7 @@ fn defer_close_requested(value: Option<&str>) -> bool {
 /// Off where each title list is looked at by itself: a diagnostics build
 /// (captures, pass records, per-list timing), `LARP_GPU_TIMING` (each list
 /// runs alone) and `LARP_D3D12_DRED` (its markers name a list's commands).
-/// `LARP_CARRIERS=0`, or unset, is one host list per title recording.
+/// `LARP_CARRIERS=0` (or `off`/`false`/`no`) reverts to one host list per title recording.
 pub(crate) fn carriers_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -5535,7 +5537,7 @@ pub(crate) fn carriers_on() -> bool {
             tracing::info!(
                 on,
                 refused = refused.unwrap_or("no"),
-                "carriers: the title recordings of a submission share host lists (LARP_CARRIERS=1)"
+                "carriers: the title recordings of a submission share host lists (LARP_CARRIERS)"
             );
         }
         on
@@ -5554,7 +5556,10 @@ fn budget_is_shared(zeroed: bool, on_card: bool) -> bool {
 }
 
 fn carriers_requested(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
 }
 
 /// Why title recordings do not share host lists here, asked for or not.
@@ -16898,6 +16903,18 @@ impl Host {
         crate::vendor::policy().tiles_after_copies
     }
 
+    /// Whether `Class::Geometry` tile mappings run on `copy_queue` directly
+    /// (`LARP_COPY_QUEUE_TILES`, default on; `0`/`off`/`false`/`no` reverts to graphics queue).
+    pub(crate) fn copy_queue_tiles(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            !matches!(
+                std::env::var("LARP_COPY_QUEUE_TILES").ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+                Some("0" | "off" | "false" | "no")
+            )
+        })
+    }
+
     /// Tile mappings of reserved resources (`crate::sparse`, `crate::poolheap`)
     /// go to graphics ahead of the submission's lists: `send` puts them on
     /// the queue it is given. With `unmaps` (mappings taken out) the queue
@@ -16922,35 +16939,34 @@ impl Host {
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
     }
 
-    /// A send updated tile mappings of the pieces' buffers on the graphics queue
-    /// (`crate::sparse::send`, under the submission lock): a fence of
-    /// their own is signalled behind them there, for the copy queue
-    /// ([`Host::copies_behind_tiles`]). The queues' own fences are left to
-    /// the submissions.
-    pub(crate) fn geometry_tiles_sent(&self) {
+    /// Signals `tiles_fence` on the graphics queue behind tile operations sent
+    /// there and returns the fence value.
+    pub(crate) fn signal_tiles_fence(&self) -> u64 {
         let value = self.tiles_sent.load(Ordering::Relaxed) + 1;
         // SAFETY: our queue and a fence of ours.
         if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(&self.tiles_fence, value) } {
             fail_hr(e.code(), format_args!("the tile mappings' fence could not be signalled on the graphics queue ({e})"));
         }
         self.tiles_sent.store(value, Ordering::Relaxed);
+        value
     }
 
-    /// The copy queue runs nothing sent to it from here on before the
-    /// graphics queue has applied the signalled tile changes to the pieces'
-    /// buffers: a wait on the copy queue for the mappings' fence,
-    /// unless it waits for that much already or the fence has reached it.
-    /// Under the submission lock, as the sends are. No queue waits for
-    /// what is sent after its own wait: the fence's signal is on the
-    /// graphics queue before this wait is on the copy queue, and a host
-    /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
-    /// signal the copy queue got before or gets behind this.
-    fn copies_behind_tiles(&self) {
-        let value = self.tiles_sent.load(Ordering::Relaxed);
-        if value <= self.tiles_waited.load(Ordering::Relaxed) {
+    /// A send updated tile mappings of the pieces' or alias-pool buffers on the
+    /// graphics queue (`crate::poolheap::send`, or `crate::sparse::send` when
+    /// `LARP_COPY_QUEUE_TILES=0`): signals `tiles_fence` and advances
+    /// `tiles_for_copy` so later copy-queue writes wait for those mappings.
+    pub(crate) fn geometry_tiles_sent(&self) {
+        let value = self.signal_tiles_fence();
+        self.tiles_for_copy.fetch_max(value, Ordering::Relaxed);
+    }
+
+    /// Orders `copy_queue` behind `tiles_fence` reaching `value`, unless it
+    /// already waited for at least `value` or the fence has completed.
+    fn wait_copy_for_tiles(&self, value: u64) {
+        if value == 0 || value <= self.tiles_waited.load(Ordering::Relaxed) {
             return;
         }
-        self.tiles_waited.store(value, Ordering::Relaxed);
+        self.tiles_waited.fetch_max(value, Ordering::Relaxed);
         // SAFETY: a plain query.
         if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
             return;
@@ -16961,6 +16977,26 @@ impl Host {
             fail_hr(e.code(), format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
         crate::pieces::copies_waited();
+    }
+
+    /// The copy queue runs nothing sent to it from here on before the
+    /// graphics queue has applied the signalled tile changes to the pieces'
+    /// or alias-pool buffers (`tiles_for_copy`).
+    fn copies_behind_tiles(&self) {
+        self.wait_copy_for_tiles(self.tiles_for_copy.load(Ordering::Relaxed));
+    }
+
+    /// Runs `Class::Geometry` tile mappings on `copy_queue` so they stay
+    /// FIFO-ordered after prior copy writes and before subsequent piece uploads
+    /// without a graphics-to-copy fence ping-pong. When `wait_tiles_fence > 0`,
+    /// waits for earlier alive-buffer graphics unmaps on that buffer first.
+    pub(crate) fn copy_tiles_send(&self, wait_tiles_fence: u64, send: impl FnOnce(&ID3D12CommandQueue)) {
+        if wait_tiles_fence > 0 {
+            self.wait_copy_for_tiles(wait_tiles_fence);
+        }
+        crate::submitzones::host(|| send(&self.copy_queue));
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        self.signal_copies();
     }
 
     /// The title's waits put a submission to host queue `queue` behind the
@@ -17872,7 +17908,7 @@ impl Host {
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.
-        crate::heapfeed::cut(this_submission);
+        let cut_times = crate::heapfeed::cut_timed(this_submission, cq_t0.is_some());
         let cq_t3 = cq_t0.map(|_| std::time::Instant::now());
         // P0: `EXECUTED` must reach this cut on every path past it; fired
         // after the execute below, with the drop as backstop.
@@ -17883,11 +17919,17 @@ impl Host {
         if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (cq_t0, cq_t1, cq_t2, cq_t3) {
             let total = t0.elapsed();
             if total.as_secs_f64() * 1e3 >= 2.0 {
+                let ct = cut_times.unwrap_or_default();
                 tracing::info!(
                     total_ms = format_args!("{:.2}", total.as_secs_f64() * 1e3),
                     flush_ms = format_args!("{:.2}", (t1 - t0).as_secs_f64() * 1e3),
                     prelude_ms = format_args!("{:.2}", (t2 - t1).as_secs_f64() * 1e3),
                     cut_ms = format_args!("{:.2}", (t3 - t2).as_secs_f64() * 1e3),
+                    feed_ms = format_args!("{:.2}", ct.feed_ms),
+                    obj_cut_ms = format_args!("{:.2}", ct.obj_cut_ms),
+                    lanes_ms = format_args!("{:.2}", ct.lanes_ms),
+                    written_ms = format_args!("{:.2}", ct.written_ms),
+                    obj_wait_ms = format_args!("{:.2}", ct.obj_wait_ms),
                     signal_ms = format_args!("{:.2}", t3.elapsed().as_secs_f64() * 1e3),
                     "copy_queue slow detail"
                 );
@@ -28057,13 +28099,14 @@ mod removal_report_tests {
         list.release();
     }
 
-    /// `LARP_CARRIERS` is off unless asked for, and off however it is asked
-    /// wherever each title list is looked at by itself.
+    /// `LARP_CARRIERS` defaults ON (Wave 3A: 2.72x fewer host command lists),
+    /// and is refused wherever each title list is looked at by itself.
     #[test]
-    fn carriers_are_opt_in_and_refused_where_lists_are_looked_at_singly() {
+    fn carriers_default_on_and_refused_where_lists_are_looked_at_singly() {
         for (value, asked) in [
-            (None, false), (Some("0"), false), (Some("off"), false), (Some(""), false), (Some("2"), false),
+            (None, true), (Some(""), true), (Some("2"), true),
             (Some("1"), true), (Some(" ON "), true), (Some("true"), true), (Some("yes"), true),
+            (Some("0"), false), (Some("off"), false), (Some("FALSE"), false), (Some(" no "), false),
         ] {
             assert_eq!(carriers_requested(value), asked, "{value:?}");
         }
@@ -28080,9 +28123,9 @@ mod removal_report_tests {
             carriers_refused(true, false, cfg!(feature = "diagnostics")).is_some(),
             cfg!(feature = "diagnostics")
         );
-        // Not asked for here: one host list per title recording.
+        // Default ON unless refused by diagnostics/timing/DRED.
         if std::env::var_os("LARP_CARRIERS").is_none() {
-            assert!(!carriers_on());
+            assert_eq!(carriers_on(), carriers_refused(late(), dred_on(), cfg!(feature = "diagnostics")).is_none());
         }
     }
 

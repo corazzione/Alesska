@@ -92,12 +92,28 @@ fn track_heap_cuts(requested: bool, heap: &OnceLock<Arc<Shadow>>) -> bool {
 /// write in place decided from here on is first seen by the next one; waits
 /// for the bytes of those decided before ([`direct`]).
 /// Nothing with `LARP_HEAP_DIRECT` and `LARP_OBJECT_DIRECT` off (two loads).
+/// Sub-stage timings captured inside [`cut_timed`] when `LARP_LOG_HITCH_DETAIL` is on.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CutTimes {
+    pub(crate) feed_ms: f64,
+    pub(crate) obj_cut_ms: f64,
+    pub(crate) lanes_ms: f64,
+    pub(crate) written_ms: f64,
+    pub(crate) obj_wait_ms: f64,
+}
+
+#[allow(dead_code)]
 pub(crate) fn cut(number: u64) {
+    let _ = cut_timed(number, false);
+}
+
+pub(crate) fn cut_timed(number: u64, timed: bool) -> Option<CutTimes> {
     let heap = track_heap_cuts(direct::wanted(), &FED);
     let obj = crate::bufobj::direct_wanted();
     if !heap && !obj {
-        return;
+        return None;
     }
+    let t0 = timed.then(std::time::Instant::now);
     // The heap's cut, under the feed's lock while heap-direct writes are
     // decided there (without them the numbering alone still moves, as
     // before, since object-direct stamps read it).
@@ -107,18 +123,32 @@ pub(crate) fn cut(number: u64) {
     } else {
         direct::cut_locked(number)
     };
+    let t1 = t0.map(|_| std::time::Instant::now());
     // P2: a second epoch bump serialized against object-direct closes (under
     // `OWNED_SENDS`), so the waits below cannot miss one in flight.
     let obj_epoch = if obj { Some(crate::shadow::cut_objdirect_epoch()) } else { None };
+    let t2 = t0.map(|_| std::time::Instant::now());
     // The shards' writers take no lock of the feed: they see the number
     // above, or are waited for here.
     if let Some(lanes) = direct::cut_lanes() {
         direct::wait_lanes(lanes);
     }
+    let t3 = t0.map(|_| std::time::Instant::now());
     direct::wait_written(epoch);
+    let t4 = t0.map(|_| std::time::Instant::now());
     if let Some(obj_epoch) = obj_epoch {
         direct::wait_written(obj_epoch);
     }
+    let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) = (t0, t1, t2, t3, t4) else {
+        return None;
+    };
+    Some(CutTimes {
+        feed_ms: (t1 - t0).as_secs_f64() * 1e3,
+        obj_cut_ms: (t2 - t1).as_secs_f64() * 1e3,
+        lanes_ms: (t3 - t2).as_secs_f64() * 1e3,
+        written_ms: (t4 - t3).as_secs_f64() * 1e3,
+        obj_wait_ms: t4.elapsed().as_secs_f64() * 1e3,
+    })
 }
 
 /// Submission `number`'s lists were handed to the card (`Host::submit`,

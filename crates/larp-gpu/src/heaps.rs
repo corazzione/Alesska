@@ -80,6 +80,36 @@ const OVER_BUDGET_IDLE_MS: u64 = 1_000;
 /// free after the world loaded. In 4 MiB heaps: 39 heaps holding 15-38 MB
 /// free, about 90 MB back to the texture streamer, fps unchanged (#5692).
 pub(crate) const FIXED_TILE_HEAP: u64 = 4 << 20;
+/// Larger fixed tile heaps on GPUs with >= [`SMALL_CARD`] VRAM to reduce
+/// heap-object churn from ray-tracing structures and positions.
+const LARGE_FIXED_TILE_HEAP: u64 = 32 << 20;
+
+fn parse_large_tile_heaps(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether cards with >= [`SMALL_CARD`] VRAM use 32 MiB [`Kind::CardTilesFixed`]
+/// heaps (`LARP_LARGE_TILE_HEAPS`, default on; `0`/`off`/`false`/`no` keeps 4 MiB heaps).
+fn large_tile_heaps_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_large_tile_heaps(std::env::var("LARP_LARGE_TILE_HEAPS").ok().as_deref()))
+}
+
+fn fixed_tile_heap_for(dedicated: u64, enabled: bool) -> u64 {
+    if enabled && dedicated >= SMALL_CARD { LARGE_FIXED_TILE_HEAP } else { FIXED_TILE_HEAP }
+}
+
+fn fixed_tile_heap_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&size) = SIZE.get() {
+        return size;
+    }
+    let Some(host) = crate::host::host() else { return FIXED_TILE_HEAP };
+    *SIZE.get_or_init(|| fixed_tile_heap_for(host.adapter_memory(), large_tile_heaps_enabled()))
+}
 
 /// Use the effective budget, falling back to dedicated memory when the
 /// system reports no figures. Latched with the chunk size in pieces.
@@ -173,7 +203,7 @@ fn selected_heap_size_with(
     geometry: impl FnOnce() -> (u64, bool),
 ) -> u64 {
     match kind {
-        Kind::CardTilesFixed => FIXED_TILE_HEAP,
+        Kind::CardTilesFixed => fixed_tile_heap_size(),
         Kind::CardGeometryTiles => {
             let (chunk, tight) = geometry();
             geometry_heap_size(chunk, tight)
@@ -1516,7 +1546,7 @@ mod tests {
         assert!(Kind::CardTilesFixed.on_card() && Kind::Card.on_card());
         assert!(!Kind::Upload.on_card() && !Kind::ReadBack.on_card() && !Kind::Shared.on_card());
         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
-        assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
+        assert_eq!(heap_size_of(Kind::CardTilesFixed), fixed_tile_heap_size());
         assert_eq!(selected_heap_size(Kind::Card, heap_size, None), heap_size());
         // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
         assert!(heap_size() == HEAP || heap_size() == SMALL_CARD_HEAP);
@@ -1588,7 +1618,7 @@ mod tests {
                 let size = selected_heap_size(Kind::Card, || panic!("no adapter query needed"), card);
                 assert_eq!(size, mb << 20);
                 assert!(size >= MOST && size.is_multiple_of(STEP));
-                assert_eq!(selected_heap_size(Kind::CardTilesFixed, || unreachable!(), card), FIXED_TILE_HEAP);
+                assert_eq!(selected_heap_size(Kind::CardTilesFixed, || unreachable!(), card), fixed_tile_heap_size());
                 assert_eq!(selected_heap_size(Kind::Upload, || automatic, card), system);
                 for kind in [Kind::ReadBack, Kind::Shared] {
                     let size = selected_heap_size(kind, || panic!("no adapter query needed"), card);
@@ -1597,6 +1627,21 @@ mod tests {
             }
         }
         assert_eq!(card_heap_override("32"), Some(MOST));
+    }
+
+    #[test]
+    fn large_tile_heaps_env_and_sizing() {
+        assert!(parse_large_tile_heaps(None));
+        assert!(parse_large_tile_heaps(Some("1")));
+        assert!(!parse_large_tile_heaps(Some("0")));
+        assert!(!parse_large_tile_heaps(Some("off")));
+        assert!(!parse_large_tile_heaps(Some("false")));
+        assert!(!parse_large_tile_heaps(Some("no")));
+        assert_eq!(fixed_tile_heap_for(0, true), FIXED_TILE_HEAP);
+        assert_eq!(fixed_tile_heap_for(SMALL_CARD - 1, true), FIXED_TILE_HEAP);
+        assert_eq!(fixed_tile_heap_for(SMALL_CARD, true), LARGE_FIXED_TILE_HEAP);
+        assert_eq!(fixed_tile_heap_for(SMALL_CARD, false), FIXED_TILE_HEAP);
+        assert!(LARGE_FIXED_TILE_HEAP < HEAP && LARGE_FIXED_TILE_HEAP.is_multiple_of(STEP));
     }
 
     #[test]

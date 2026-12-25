@@ -475,6 +475,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SL_BUFFERS",
     "LARP_FG_SPIN_US",
     "LARP_COALESCE_SENDS",
+    "LARP_DEFER_FSR",
+    "LARP_LARGE_TILE_HEAPS",
+    "LARP_COPY_QUEUE_TILES",
+    "LARP_SPARSE_IDLE_MS",
+    "LARP_SPARSE_UNMAP_BATCH",
     "LARP_DROP_UNBUILT_RT",
     "LARP_TURN_LIMIT",
     // Recovery from faults in the title's scripts (`larp-loader`).
@@ -1609,6 +1614,8 @@ mod tests {
             "LARP_RT_COMPACT_PREBUILT", "LARP_RT_COMPACT_MOST", "LARP_RT_SLAB_HEAPS", "LARP_RT_FULL_TLAS",
             "LARP_RT_ORDER_POSITION_COPIES", "LARP_RT_MAX_BATCH", "LARP_RT_STAGE_POST_BUILD",
             "LARP_RT_SPAN_CACHE", "LARP_RT_PARALLEL_SIZING", "LARP_RT_REHYDRATE_FAST_BUILD",
+            "LARP_DEFER_FSR", "LARP_LARGE_TILE_HEAPS", "LARP_COPY_QUEUE_TILES",
+            "LARP_SPARSE_IDLE_MS", "LARP_SPARSE_UNMAP_BATCH",
         ] {
             assert!(!affects_blobs(OsStr::new(key)));
             for value in ["0", "1", "256"] {
