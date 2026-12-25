@@ -15,6 +15,7 @@ mod inspect;
 mod mips;
 mod mods;
 mod pieces;
+mod queue_put;
 mod rain;
 mod record_room;
 mod run;
