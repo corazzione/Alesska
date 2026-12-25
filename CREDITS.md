@@ -17,7 +17,7 @@ Alesska is a collaborative continuation built on top of open community projects.
 
 - **D3D12 Memory Allocator (D3D12MA)** — AMD (`crates/larp-gpu/d3d12ma/LICENSE.txt`, `NOTICES.txt`)
 - **NVIDIA Image Scaling (NIS)** — NVIDIA (`crates/larp-gpu/src/nis/LICENSE.txt`)
-- **Archivo font** — Omnibus-Type, SIL OFL (`crates/larp-overlay/assets/OFL.txt`)
+- **Archivo font** — Omnibus-Type, SIL OFL (`launcher/src/fonts/OFL.txt`)
 - **VI-Ultrawide** — ultrawide/aspect patching credits (`crates/larp-ultrawide/CREDITS.txt`)
 - **Direct3D 12 Agility SDK** — Microsoft (downloaded directly from NuGet by the user via Runtimes)
 - **SDL3** — libsdl-org (downloaded directly from GitHub Releases via Runtimes)
