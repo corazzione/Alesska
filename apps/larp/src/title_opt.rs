@@ -58,10 +58,27 @@ const PSO_GEN_MASK: u64 = (1u64 << 40) - 1;
 /// IAT slot for `api-ms-win-crt-math-l1-1-0.dll!tanf` (called 4-5x per call in `#2 self 0x3261fd0`).
 const TANF_IAT_RVA: usize = 0x0679_4710;
 
+/// Hot cross-thread entity scan (`0x227a320`, #1 non-audio gameplay RIP hotspot in Wave 8A).
+const ENTITY_SCAN_227A320_RVA: usize = 0x0227_A320;
+const ENTITY_SCAN_227A320_PROLOGUE: [u8; 32] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+    0x56, 0x57, 0x55, 0x53,
+    0xB8, 0x88, 0x12, 0x00, 0x00,
+    0xE8, 0x0A, 0xCE, 0x3C, 0x03,
+    0x48, 0x29, 0xC4,
+    0xC5, 0x78, 0x29, 0x8C, 0x24, 0x70, 0x12,
+];
+const ENTITY_POOLS_PTR_RVA: usize = 0x0ABB_E7C0;
+const ENTITY_BITS_TBL_RVA: usize = 0x0AB7_5FB0;
+const ENTITY_GLOBAL_D210_RVA: usize = 0x0ABC_D210;
+const ENTITY_GLOBAL_D128_RVA: usize = 0x0AB5_D128;
+const ENTITY_HELPER_4D9EDB0_RVA: usize = 0x04D9_EDB0;
+
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PSO_LOOKUP: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PSO_TEARDOWN: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TANF: AtomicUsize = AtomicUsize::new(0);
+static ORIG_ENTITY_SCAN_227A320: AtomicUsize = AtomicUsize::new(0);
 
 /// Frame-epoch hook retained for `subrender.rs` compatibility.
 /// PSO L1 cache invalidation is driven directly by `hook_pso_teardown` (`0x2482c70`)
@@ -1342,6 +1359,188 @@ fn install_fast_tanf(base: usize) {
 /// Installs guest engine micro-architectural optimizations on the byte-verified
 /// retail Scarlett build. Each lever defaults ON (matching runtime defaults) with
 /// an independent `=0` kill switch; `LARP_PSO_CACHE_VERIFY` defaults OFF (`0`).
+#[inline(always)]
+fn compute_odd_inv(odd: u64) -> u64 {
+    let mut x = odd;
+    for _ in 0..6 {
+        x = x.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(x)));
+    }
+    x
+}
+
+#[inline(always)]
+fn fast_pool_div(cache: &mut [(u32, u8, u64, u64); 256], pool_idx: usize, offset: u64, stride: u32) -> u64 {
+    if stride == 0 {
+        return 0;
+    }
+    let entry = &mut cache[pool_idx & 0xFF];
+    if entry.0 != stride {
+        let shift = stride.trailing_zeros() as u8;
+        let odd = (stride as u64) >> shift;
+        *entry = (stride, shift, compute_odd_inv(odd), u64::MAX / (stride as u64));
+    }
+    let q = (offset >> entry.1).wrapping_mul(entry.2);
+    if q <= entry.3 && q.wrapping_mul(stride as u64) == offset {
+        q
+    } else {
+        offset / (stride as u64)
+    }
+}
+
+#[inline(always)]
+unsafe fn flush_entity_batch(
+    rsi: *mut u8,
+    cap_off: usize,
+    cnt_off: usize,
+    ptr_off: usize,
+    buf: &[[u32; 3]; 128],
+    cnt: u32,
+) {
+    use std::sync::atomic::AtomicU32;
+    if cnt == 0 {
+        return;
+    }
+    // SAFETY: offsets verified against retail `0x227a560..0x227a69e`.
+    unsafe {
+        let cap = *(rsi.add(cap_off) as *const u32);
+        let atomic_cnt = &*(rsi.add(cnt_off) as *const AtomicU32);
+        let mut cur = atomic_cnt.load(Ordering::Relaxed);
+        loop {
+            let next = cur.wrapping_add(cnt);
+            if next > cap {
+                return;
+            }
+            match atomic_cnt.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => {
+                    let dst = (*(rsi.add(ptr_off) as *const *mut [u32; 3])).add(cur as usize);
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), dst, cnt as usize);
+                    return;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+/// Surgical recompilation of `0x227a320`: replaces per-entity 64-bit `DIV R9`
+/// with a 256-entry exact modular-inverse divisor cache and 4-ahead entity prefetch.
+extern "win64" fn hook_entity_scan_227a320(rsi: *mut u8, start: u32, end: u32) {
+    if end <= start {
+        return;
+    }
+    thread_local! {
+        static DIV_CACHE: std::cell::UnsafeCell<[(u32, u8, u64, u64); 256]> =
+            const { std::cell::UnsafeCell::new([(0, 0, 0, 0); 256]) };
+    }
+    let base = TITLE_BASE.load(Ordering::Relaxed);
+    let mut buf_neg = [[0u32; 3]; 128];
+    let mut buf_zero = [[0u32; 3]; 128];
+    let mut buf_pos = [[0u32; 3]; 128];
+    let mut cnt_neg = 0u32;
+    let mut cnt_zero = 0u32;
+    let mut cnt_pos = 0u32;
+
+    // SAFETY: exact instruction-by-instruction match of retail `0x227a320..0x227a69e`.
+    unsafe {
+        let pools = (base + ENTITY_POOLS_PTR_RVA) as *const *const u8;
+        let bits_tbl = (base + ENTITY_BITS_TBL_RVA) as *const u8;
+        let helper_4d9edb0: unsafe extern "win64" fn(u32, *mut u32, u32) =
+            std::mem::transmute(base + ENTITY_HELPER_4D9EDB0_RVA);
+        DIV_CACHE.with(|cell| {
+            let div_cache = &mut *cell.get();
+            for idx in start..end {
+                let ents = *(rsi.add(0x4d0) as *const *const *mut u8);
+                #[cfg(target_arch = "x86_64")]
+                if idx + 4 < end {
+                    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    let p = *ents.add((idx + 4) as usize);
+                    if !p.is_null() {
+                        _mm_prefetch(p.add(0x30) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(p.add(0xb4) as *const i8, _MM_HINT_T0);
+                    }
+                }
+                let r14 = *ents.add(idx as usize);
+                if (*r14.add(0x31) as i8) < 0 {
+                    continue;
+                }
+                if (*r14.add(0x35) & 0x40) != 0 {
+                    continue;
+                }
+                if (*(r14.add(0xb4) as *const u32) & 0x3e) != 0x18 {
+                    let vtbl = *(r14 as *const *const usize);
+                    let vcall: unsafe extern "win64" fn(*mut u8) -> u8 =
+                        std::mem::transmute(*vtbl.add(0x50 / 8));
+                    if vcall(r14) == 0 {
+                        continue;
+                    }
+                }
+                let pool_idx = *r14.add(0x30) as usize;
+                let mut val = *(r14.add(0xc8) as *const f32);
+                let pool_hdr = *pools.add(pool_idx);
+                let offset = (r14 as u64).wrapping_sub(*(pool_hdr as *const u64));
+                let stride = *(pool_hdr.add(8) as *const u32);
+                let elem_idx = fast_pool_div(div_cache, pool_idx, offset, stride);
+                let bits_ptr = *((bits_tbl.add(pool_idx << 4)) as *const *const u32);
+                let bit_off = (elem_idx as u32).wrapping_mul(4);
+                let bit_word = *bits_ptr.add((bit_off >> 5) as usize);
+                if ((bit_word >> (bit_off & 31)) & 8) == 0 {
+                    let next = val - 1.0f32;
+                    // Exact `vmaxss xmm9, 0.0, next`: returns `next` when `next >= 0.0` or NaN.
+                    val = if 0.0f32 > next { 0.0f32 } else { next };
+                    *(r14.add(0xc8) as *mut f32) = val;
+                }
+                if val >= 6.0f32 {
+                    continue;
+                }
+                let entry: &mut [u32; 3] = if val < 0.0f32 {
+                    if cnt_neg == 128 {
+                        break;
+                    }
+                    let e = &mut buf_neg[cnt_neg as usize];
+                    cnt_neg += 1;
+                    e
+                } else if val == 0.0f32 {
+                    if cnt_zero == 128 {
+                        break;
+                    }
+                    let e = &mut buf_zero[cnt_zero as usize];
+                    cnt_zero += 1;
+                    e
+                } else {
+                    if *rsi.add(0x4a4) != 1 {
+                        continue;
+                    }
+                    if cnt_pos == 128 {
+                        break;
+                    }
+                    let bit = (*r14.add(0x96) & 0x0f) as u32;
+                    let mask = *(rsi.add(0xe00) as *const u32);
+                    if (mask & (1u32 << bit)) == 0 {
+                        continue;
+                    }
+                    let e = &mut buf_pos[cnt_pos as usize];
+                    cnt_pos += 1;
+                    e
+                };
+                let slot_lo = (elem_idx as u32) & 0x1_ffff;
+                let gen_arr = *(pool_hdr.add(0x28) as *const *const u32);
+                let gen_bits = (*gen_arr.add(slot_lo as usize)).wrapping_shl(5) & 0xFFC0_0000;
+                entry[0] = (((pool_idx as u32) & 0x1f) << 17) | slot_lo | gen_bits;
+                let d210 = *((base + ENTITY_GLOBAL_D210_RVA) as *const *const *const u8);
+                let d128 = *((base + ENTITY_GLOBAL_D128_RVA) as *const u32);
+                let ecx_arg = *((*d210.add(d128 as usize)).add(8) as *const u32);
+                let r14_20 = *(r14.add(0x20) as *const *const u8);
+                let r8d_arg = *(r14_20.add(0x5c) as *const u32);
+                helper_4d9edb0(ecx_arg, &mut entry[1], r8d_arg);
+                entry[2] = val.to_bits();
+            }
+        });
+        flush_entity_batch(rsi, 0x4d8, 0x4dc, 0x4e0, &buf_neg, cnt_neg);
+        flush_entity_batch(rsi, 0x4e8, 0x4ec, 0x4f0, &buf_zero, cnt_zero);
+        flush_entity_batch(rsi, 0x4f8, 0x4fc, 0x500, &buf_pos, cnt_pos);
+    }
+}
+
 pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
     let pso_on = env_default_on("LARP_PSO_CACHE");
     let pso_verify = env_opt_in("LARP_PSO_CACHE_VERIFY");
@@ -1353,6 +1552,7 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
     let scan_on = env_default_on("LARP_FAST_SCAN_4DA9EC0");
     let rt_prefetch_on = env_default_on("LARP_RT_COLLECTOR_PREFETCH");
     let priority_scan_on = env_default_on("LARP_FAST_SCAN_4D9D9F0");
+    let entity_scan_on = env_default_on("LARP_FAST_ENTITY_SCAN_227A320");
     PSO_CACHE_VERIFY.store(pso_verify, Ordering::Release);
     tracing::info!(
         LARP_PSO_CACHE = u8::from(pso_on),
@@ -1363,7 +1563,8 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
         LARP_FAST_SCAN_4DA9EC0 = u8::from(scan_on),
         LARP_RT_COLLECTOR_PREFETCH = u8::from(rt_prefetch_on),
         LARP_FAST_SCAN_4D9D9F0 = u8::from(priority_scan_on),
-        "larp::title_opt: LARP_PSO_CACHE={} LARP_PSO_CACHE_VERIFY={} LARP_CAS_TO_LOCK_ADD={} LARP_DIV4_PATCH={} LARP_FAST_TANF={} LARP_FAST_SCAN_4DA9EC0={} LARP_RT_COLLECTOR_PREFETCH={} LARP_FAST_SCAN_4D9D9F0={}",
+        LARP_FAST_ENTITY_SCAN_227A320 = u8::from(entity_scan_on),
+        "larp::title_opt: LARP_PSO_CACHE={} LARP_PSO_CACHE_VERIFY={} LARP_CAS_TO_LOCK_ADD={} LARP_DIV4_PATCH={} LARP_FAST_TANF={} LARP_FAST_SCAN_4DA9EC0={} LARP_RT_COLLECTOR_PREFETCH={} LARP_FAST_SCAN_4D9D9F0={} LARP_FAST_ENTITY_SCAN_227A320={}",
         u8::from(pso_on),
         u8::from(pso_verify),
         u8::from(cas_on),
@@ -1372,8 +1573,9 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
         u8::from(scan_on),
         u8::from(rt_prefetch_on),
         u8::from(priority_scan_on),
+        u8::from(entity_scan_on),
     );
-    if !(pso_on || cas_on || div4_on || tanf_on || scan_on || rt_prefetch_on || priority_scan_on) {
+    if !(pso_on || cas_on || div4_on || tanf_on || scan_on || rt_prefetch_on || priority_scan_on || entity_scan_on) {
         return;
     }
     if blake3_hex != TITLE_IMAGE_BLAKE3 {
@@ -1382,6 +1584,33 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
     }
 
     TITLE_BASE.store(base, Ordering::Release);
+
+    if entity_scan_on {
+        let target = base + ENTITY_SCAN_227A320_RVA;
+        // SAFETY: mapped title code before any title thread starts.
+        let ok = unsafe {
+            std::slice::from_raw_parts(target as *const u8, ENTITY_SCAN_227A320_PROLOGUE.len())
+        } == ENTITY_SCAN_227A320_PROLOGUE;
+        if !ok {
+            tracing::warn!("larp::title_opt: 0x227a320 prologue mismatch; leaving retail entity scan active");
+        } else {
+            match unsafe {
+                larp_loader::detour(
+                    target,
+                    &ENTITY_SCAN_227A320_PROLOGUE[..12],
+                    &[],
+                    hook_entity_scan_227a320 as *const () as usize,
+                    &ORIG_ENTITY_SCAN_227A320,
+                )
+            } {
+                Ok(()) => tracing::info!(
+                    rva = format_args!("{ENTITY_SCAN_227A320_RVA:#x}"),
+                    "larp::title_opt: 0x227a320 fast entity scan active (LARP_FAST_ENTITY_SCAN_227A320=1)"
+                ),
+                Err(e) => tracing::warn!("larp::title_opt: 0x227a320 detour skipped: {e}"),
+            }
+        }
+    }
 
     if pso_on {
         let lookup_target = base + PSO_LOOKUP_RVA;
@@ -2321,5 +2550,28 @@ mod tests {
             assert!(ulp <= 1, "x={x}: got={got} ({:#x}) want={want} ({:#x}) ulp={ulp}", got.to_bits(), want.to_bits());
         }
         assert!(max_ulp <= 1);
+    }
+
+    #[test]
+    fn fast_pool_div_matches_exact_quotient_for_multiples_and_remainders() {
+        let mut cache = [(0u32, 0u8, 0u64, 0u64); 256];
+        for stride in 1u32..=512 {
+            let pool_idx = stride as usize;
+            for k in [0u64, 1, 2, 7, 17, 127, 4096, 131_071] {
+                let exact = k * stride as u64;
+                assert_eq!(fast_pool_div(&mut cache, pool_idx, exact, stride), k, "stride={stride} k={k}");
+                if stride > 1 {
+                    let rem = exact + 1;
+                    assert_eq!(fast_pool_div(&mut cache, pool_idx, rem, stride), rem / stride as u64);
+                }
+            }
+        }
+        for (idx, stride) in [(0usize, 0x8ad0u32), (1, 0x320), (2, 0x1b8), (3, 0x1000)] {
+            for k in [0u64, 1, 5, 64, 1024, 65_535] {
+                let off = k * stride as u64;
+                assert_eq!(fast_pool_div(&mut cache, idx, off, stride), k);
+                assert_eq!(fast_pool_div(&mut cache, idx, off + 7, stride), (off + 7) / stride as u64);
+            }
+        }
     }
 }
