@@ -61,6 +61,12 @@ larp_rt_collector_prefetch_begin:
     cmp ecx, {lookahead}
     jbe 2f
     prefetcht0 [rdi + r14*8 + {lookahead_bytes}]
+    mov rcx, [rdi + r14*8 + {lookahead_bytes}]
+    test rcx, rcx
+    jz 2f
+    prefetcht0 [rcx]
+    prefetcht0 [rcx + 0xc0]
+    prefetcht0 [rcx + 0x138]
 2:
     mov rcx, [rsp + 0xa8]
     test rcx, rcx
@@ -498,11 +504,18 @@ larp_rt_collector_run_excerpt:
         );
         let restore = instructions
             .iter()
-            .find(|i| i.ip() == hint.next_ip())
+            .find(|i| {
+                i.ip() >= hint.next_ip()
+                    && i.mnemonic() == Mnemonic::Mov
+                    && i.memory_base() == Register::RSP
+                    && i.memory_displacement64() == 0xa8
+            })
             .unwrap();
-        assert_eq!(restore.mnemonic(), Mnemonic::Mov);
-        assert_eq!(restore.memory_base(), Register::RSP);
-        assert_eq!(restore.memory_displacement64(), 0xa8);
+        let chase_prefetches = instructions
+            .iter()
+            .filter(|i| i.ip() >= hint.next_ip() && i.ip() < restore.ip() && i.mnemonic() == Mnemonic::Prefetcht0)
+            .count();
+        assert_eq!(chase_prefetches, 3);
         let guards: Vec<_> = instructions
             .iter()
             .filter(|i| i.mnemonic() == Mnemonic::Jbe)
