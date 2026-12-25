@@ -263,6 +263,153 @@ fn quad_report(frames: f64) {
     );
 }
 
+/// Opt-in sub-stage cycle profiler for `bind()`, `execute_indirect()`, and `dispatch()` (`LARP_BIND_PROF=1`).
+/// Zero `rdtsc` / atomic overhead when disabled (one cached `OnceLock<bool>` load per call).
+mod bind_prof {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::{AcqRel, Relaxed}};
+
+    const BUCKETS: usize = 16;
+    const NAMES: [&str; BUCKETS] = [
+        "ei_lookup",
+        "ei_clamp",
+        "ei_d3d12",
+        "disp_d3d12",
+        "bind_setup",
+        "bind_table_lists",
+        "bind_memory",
+        "bind_prom_lookup",
+        "bind_prom_srvs",
+        "bind_prom_tsrvs",
+        "bind_prom_bundle",
+        "bind_prom_uavs",
+        "bind_userdata",
+        "bind_roots_cbv",
+        "prep_inputs_tgt",
+        "bind_other",
+    ];
+    const EI_KIND_NAMES: [&str; 5] = ["DRAW", "INDEXED", "DISPATCH", "MESH", "OTHER"];
+
+    static COUNT: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
+    static CYCLES: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
+    static EI_KIND_COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static EI_KIND_CYCLES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+    static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+
+    #[inline(always)]
+    pub(super) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            matches!(
+                std::env::var("LARP_BIND_PROF").ok().as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+                Some("1" | "true" | "on")
+            )
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn rdtsc() -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: RDTSC is always available on supported x86-64 hosts.
+        unsafe { core::arch::x86_64::_rdtsc() }
+        #[cfg(not(target_arch = "x86_64"))]
+        0
+    }
+
+    #[inline(always)]
+    pub(super) fn note(prof: bool, bucket: usize, t0: u64) {
+        if !prof {
+            return;
+        }
+        let dt = rdtsc().saturating_sub(t0);
+        COUNT[bucket].fetch_add(1, Relaxed);
+        CYCLES[bucket].fetch_add(dt, Relaxed);
+    }
+
+    #[inline(always)]
+    pub(super) fn note_ei_kind(prof: bool, kind: u32, t0: u64) {
+        if !prof {
+            return;
+        }
+        let idx = match kind {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            10 => 3,
+            _ => 4,
+        };
+        let dt = rdtsc().saturating_sub(t0);
+        EI_KIND_COUNT[idx].fetch_add(1, Relaxed);
+        EI_KIND_CYCLES[idx].fetch_add(dt, Relaxed);
+    }
+
+    pub(super) fn maybe_flush(prof: bool) {
+        if !prof {
+            return;
+        }
+        let origin = ORIGIN.get_or_init(std::time::Instant::now);
+        let now_ms = origin.elapsed().as_millis() as u64;
+        let last = LAST_LOG_MS.load(Relaxed);
+        if now_ms.saturating_sub(last) < 5_000 {
+            return;
+        }
+        if LAST_LOG_MS.compare_exchange(last, now_ms, AcqRel, Relaxed).is_err() {
+            return;
+        }
+        let mut rows: Vec<(&'static str, u64, u64)> = Vec::with_capacity(BUCKETS);
+        let mut total_cyc = 0u64;
+        for i in 0..BUCKETS {
+            let cyc = CYCLES[i].swap(0, Relaxed);
+            let cnt = COUNT[i].swap(0, Relaxed);
+            if cnt > 0 || cyc > 0 {
+                total_cyc = total_cyc.saturating_add(cyc);
+                rows.push((NAMES[i], cnt, cyc));
+            }
+        }
+        if total_cyc > 0 {
+            rows.sort_by(|a, b| b.2.cmp(&a.2));
+            let mut parts = String::new();
+            for (name, cnt, cyc) in rows {
+                let pct = 100.0 * cyc as f64 / total_cyc.max(1) as f64;
+                let avg = cyc / cnt.max(1);
+                if !parts.is_empty() {
+                    parts.push(' ');
+                }
+                use std::fmt::Write;
+                let _ = write!(parts, "{name}={pct:.1}%(n={cnt},cyc/op={avg})");
+            }
+            tracing::info!("BIND_PROF (5s): total_Mcyc={:.1} [{}]", total_cyc as f64 / 1e6, parts);
+        }
+        let mut ei_rows: Vec<(&'static str, u64, u64)> = Vec::with_capacity(5);
+        let mut ei_cyc = 0u64;
+        let mut ei_cnt = 0u64;
+        for i in 0..5 {
+            let cyc = EI_KIND_CYCLES[i].swap(0, Relaxed);
+            let cnt = EI_KIND_COUNT[i].swap(0, Relaxed);
+            if cnt > 0 || cyc > 0 {
+                ei_cyc = ei_cyc.saturating_add(cyc);
+                ei_cnt = ei_cnt.saturating_add(cnt);
+                ei_rows.push((EI_KIND_NAMES[i], cnt, cyc));
+            }
+        }
+        if ei_cnt > 0 {
+            ei_rows.sort_by(|a, b| b.2.cmp(&a.2));
+            let mut parts = String::new();
+            for (name, cnt, cyc) in ei_rows {
+                let pct = 100.0 * cyc as f64 / ei_cyc.max(1) as f64;
+                let avg = cyc / cnt.max(1);
+                if !parts.is_empty() {
+                    parts.push(' ');
+                }
+                use std::fmt::Write;
+                let _ = write!(parts, "{name}={pct:.1}%(n={cnt},cyc/op={avg})");
+            }
+            tracing::info!("EI_KIND_PROF (5s): total_Mcyc={:.1} calls={} [{}]", ei_cyc as f64 / 1e6, ei_cnt, parts);
+        }
+    }
+}
+
 pub(crate) fn bind_unified() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| opt_flag("LARP_BIND_UNIFIED"))
@@ -8752,12 +8899,16 @@ impl State {
         if let Some(rects) = self.quad_scissors(hidden) {
             crate::draw::scissors(list, rects);
         }
+        let prof = bind_prof::enabled();
+        let t_in = if prof { bind_prof::rdtsc() } else { 0 };
         if !self.input_buffers(list, p.slots, indexed) {
+            bind_prof::note(prof, 14, t_in);
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Geometry);
             return false;
         }
         self.targets_used(list);
+        bind_prof::note(prof, 14, t_in);
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};
@@ -8963,6 +9114,8 @@ impl State {
     /// False if the draw or dispatch must not run, e.g. a required heap
     /// or root SRV could not be made.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let prof = bind_prof::enabled();
+        let mut t_bp = if prof { bind_prof::rdtsc() } else { 0 };
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Only adjacent indirect binds can extend the preceding clamp.
         // An indirect call takes the candidate out before binding.
@@ -9164,6 +9317,7 @@ impl State {
         let input_heap = list_ctx.map(|ctx| ctx.0).or_else(|| {
             (!p.view_uses.is_empty() && self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This))
         });
+        bind_prof::note(prof, 4, t_bp);
         for (stage_index, stage) in p.stages.iter().enumerate() {
             if !p.share_inputs && inputs.scope.is_some() {
                 inputs.invalidate();
@@ -9204,6 +9358,7 @@ impl State {
             // A stage that reads a view descriptor through a table reads
             // its view tables through lists (`t<SLOT_TABLES>`).
             self.scratch.made.0.clear();
+            if prof { t_bp = bind_prof::rdtsc(); }
             let list_view = if plan.lists {
                 if counting {
                     use crate::tablefill::{N, add};
@@ -9219,6 +9374,7 @@ impl State {
                 self.sampler_tables(list, &plan.table_used, compute);
                 None
             };
+            bind_prof::note(prof, 5, t_bp);
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
             STORES.set(true);
@@ -9234,12 +9390,14 @@ impl State {
             let writes = t.stores;
             writes_or_replaced |= writes || t.replaced;
             // Title memory by address: what the shader finds it by.
+            if prof { t_bp = bind_prof::rdtsc(); }
             let memory = if plan.memory {
                 // A shader that stores only through its views declares no copy of title memory
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
                 let writes = writes && t.stores_by_address;
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
+                    bind_prof::note(prof, 6, t_bp);
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
                 };
@@ -9247,6 +9405,7 @@ impl State {
             } else {
                 None
             };
+            bind_prof::note(prof, 6, t_bp);
             self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
             let mut tokens = inline_bind::Tokens::default();
             let has_promoted_views = v2.is_some() || !stage.promoted_table_srvs.is_empty()
@@ -9277,6 +9436,7 @@ impl State {
             let mut cached_promoted_slot = None;
             let mut pending_cache: Option<PendingStage> = None;
             let mut pending_content = None;
+            if prof { t_bp = bind_prof::rdtsc(); }
             if stage_cache_eligible
                 && let Some((refresh_key, indirect_epoch, stage_seq)) = hoisted_epochs
             {
@@ -9337,8 +9497,10 @@ impl State {
                     }
                 }
             }
+            bind_prof::note(prof, 7, t_bp);
             if cached_promoted_slot.is_none() {
                 const PROMOTED_BATCH: usize = 24;
+                if prof { t_bp = bind_prof::rdtsc(); }
                 if !stage.promoted_srvs.is_empty() {
                     let mut srv_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; PROMOTED_BATCH];
                     let batch = inputs.gather(self, list, compute, input_heap, uses(ViewGroup::RootSrv));
@@ -9393,6 +9555,7 @@ impl State {
                         unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
                     }
                 }
+                bind_prof::note(prof, 8, t_bp);
                 if has_promoted_views {
                     let Some((heap, host, heap_key, staged_here, _, _)) = list_ctx else {
                         once!("draw: dropped, a stage binds promoted table SRVs without a bound view heap");
@@ -9405,6 +9568,7 @@ impl State {
                         self.prepare_table_srv_cache(refresh_key, stage_seq, moved);
                     }
                     let mut seen_synced = true;
+                    if prof { t_bp = bind_prof::rdtsc(); }
                     if !stage.promoted_table_srvs.is_empty() {
                         let mut tsrv_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; PROMOTED_BATCH];
                         let batch = inputs.gather(self, list, compute, input_heap, uses(ViewGroup::TableSrv));
@@ -9480,8 +9644,11 @@ impl State {
                     if let Some(plan) = v2
                         && !self.inline_views(list, list_ctx, compute, plan, &mut tokens, &mut inputs, uses(ViewGroup::Inline), false)
                     {
+                        bind_prof::note(prof, 9, t_bp);
                         return false;
                     }
+                    bind_prof::note(prof, 9, t_bp);
+                    if prof { t_bp = bind_prof::rdtsc(); }
                     if let Some(bundle) = &stage.promoted_bundle {
                         let batch = (bundle.entries.len() <= BUNDLE_RECORDS && usize::from(bundle.count) <= BUNDLE_RECORDS)
                             .then(|| inputs.gather(self, list, compute, Some(heap), uses(ViewGroup::BundleSrv))).flatten();
@@ -9514,11 +9681,14 @@ impl State {
                     if let Some(plan) = v2
                         && !self.inline_views(list, list_ctx, compute, plan, &mut tokens, &mut inputs, &[], true)
                     {
+                        bind_prof::note(prof, 10, t_bp);
                         return false;
                     }
+                    bind_prof::note(prof, 10, t_bp);
                     if !promoted_read_only {
                         inputs.invalidate();
                     }
+                    if prof { t_bp = bind_prof::rdtsc(); }
                     if !stage.promoted_table_uavs.is_empty() {
                         let mut tuav_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; PROMOTED_BATCH];
                         let (tuav_records, tuav_valid) = if stage.promoted_table_uavs.len() >= 2
@@ -9607,10 +9777,12 @@ impl State {
                         // bound view heap, each a shape-verified live (or null) UAV.
                         unsafe { self.sent.set(list, compute, uav_bundle.param, Arg::Table, host.gpu_handle(first).ptr) };
                     }
+                    bind_prof::note(prof, 11, t_bp);
                 }
             }
             // The promoted sampler tables: the bound host sampler heap from
             // the title's table on (its slots are the title's own).
+            if prof { t_bp = bind_prof::rdtsc(); }
             for &(table_slot, first, count, param) in &stage.promoted_samplers {
                 let Some(handle) = self.promoted_sampler_table_gpu(compute, table_slot, first, count) else {
                     once!("draw: dropped, a stage binds a promoted sampler table without a bound sampler heap");
@@ -9696,6 +9868,8 @@ impl State {
                     self.scratch.values = v;
                 }
             }
+            bind_prof::note(prof, 12, t_bp);
+            if prof { t_bp = bind_prof::rdtsc(); }
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -9922,11 +10096,13 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::clear();
                 if !self.root_uav(list, address, param, compute, writes) {
+                    bind_prof::note(prof, 13, t_bp);
                     return false;
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+            bind_prof::note(prof, 13, t_bp);
         }
         self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
         self.sent.finish(list, compute);
@@ -10712,6 +10888,8 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool, rr_frame: u64) {
+        let prof = bind_prof::enabled();
+        let t_disp = if prof { bind_prof::rdtsc() } else { 0 };
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -10751,6 +10929,7 @@ impl State {
         if p.indirect.hair_resolve {
             self.note_hair_tables();
         }
+        bind_prof::note(prof, 15, t_disp);
         if !self.bind(list, p, true) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Direct, PrepFailure::Bind);
@@ -10794,6 +10973,7 @@ impl State {
             self.rect_indirect_cache = None;
             list.bump_indirect_epoch();
         }
+        let t_d3d = if prof { bind_prof::rdtsc() } else { 0 };
         crate::barriers::before_dispatch(list);
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
@@ -10812,6 +10992,8 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        bind_prof::note(prof, 3, t_d3d);
+        bind_prof::maybe_flush(prof);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -16214,6 +16396,8 @@ impl State {
         records: crate::indirect::Records,
         rr_frame: u64,
     ) -> bool {
+        let prof = bind_prof::enabled();
+        let t_ei_total = if prof { bind_prof::rdtsc() } else { 0 };
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -16305,6 +16489,7 @@ impl State {
             },
             None => None,
         };
+        bind_prof::note(prof, 0, t_ei_total);
         let ok = self.execute_indirect_resolved(
             list,
             p,
@@ -16315,6 +16500,8 @@ impl State {
             counter.as_ref().map(|(s, at)| (&**s, *at)),
             rr_frame,
         );
+        bind_prof::note_ei_kind(prof, kind, t_ei_total);
+        bind_prof::maybe_flush(prof);
         if let IndirectShadow::Pinned(pin) = args {
             self.indirect_args_pin = Some(pin);
         }
@@ -16336,6 +16523,8 @@ impl State {
         counter: Option<(&Arc<crate::shadow::Shadow>, u64)>,
         rr_frame: u64,
     ) -> bool {
+        let prof = bind_prof::enabled();
+        let t_clamp = if prof { bind_prof::rdtsc() } else { 0 };
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
@@ -16537,6 +16726,7 @@ impl State {
         }
         let timed = cfg!(feature = "diagnostics") || crate::cardzones::times();
         let sample = timed.then(|| ((list.id(), list.indirect_epoch()), self.counted.last_indirect));
+        bind_prof::note(prof, 1, t_clamp);
         let ran = match exec_kind {
             DRAW | INDEXED | MESH => self.prepare_with(
                 list,
@@ -16619,6 +16809,7 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached on `self.last_sig`.
         let signature = &self.last_sig.2.as_ref().unwrap().0;
+        let t_d3d = if prof { bind_prof::rdtsc() } else { 0 };
         if let Some((param, dword)) = parts {
             // USER_GROUP_BASE is bound as zero. This signature only
             // dispatches and cannot change any root argument. Restoring
@@ -16648,6 +16839,7 @@ impl State {
                 )
             }
         }
+        bind_prof::note(prof, 2, t_d3d);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
