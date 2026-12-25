@@ -882,19 +882,31 @@ pub fn texture_drop_status() -> String {
 
 /// Price both texture and DEFAULT copy heap growth since the DXGI sample.
 /// Published and in-flight slab capacity are counted once in reserved().
+#[allow(dead_code)]
 pub(crate) fn may_grow(bytes: u64) -> bool {
     may_grow_after(look(), crate::texheap::bytes().map(|[heaps, _]| heaps), crate::ownedslab::reserved(), bytes)
 }
 
-fn may_grow_after(l: Look, heaps: Option<u64>, slabs: u64, bytes: u64) -> bool {
-    let Some(f) = l.figures else { return true };
-    let grown = heaps.map_or(0, |heaps| heaps.saturating_sub(l.heaps));
-    fits_growth(f.target(), f.used, l.placed, grown, slabs.saturating_sub(l.slabs), bytes)
+/// Remaining headroom under the card target after accounting for heap growth,
+/// copies admitted, and reserved slabs since the last DXGI sample (vodka-rdna PR #26).
+/// Without a sample, returns `u64::MAX` so texture heaps may grow.
+pub(crate) fn grow_room() -> u64 {
+    grow_room_after(look(), crate::texheap::bytes().map(|[heaps, _]| heaps), crate::ownedslab::reserved())
 }
 
-fn fits_growth(target: u64, used: u64, placed: u64, grown: u64, slabs: u64, bytes: u64) -> bool {
-    u128::from(used) + u128::from(placed) + u128::from(grown) + u128::from(slabs) + u128::from(bytes)
-        <= u128::from(target)
+fn grow_room_after(l: Look, heaps: Option<u64>, slabs: u64) -> u64 {
+    let Some(f) = l.figures else { return u64::MAX };
+    let grown = heaps.map_or(0, |heaps| heaps.saturating_sub(l.heaps));
+    u128::from(f.target())
+        .saturating_sub(
+            u128::from(f.used) + u128::from(l.placed) + u128::from(grown) + u128::from(slabs.saturating_sub(l.slabs)),
+        )
+        .min(u128::from(u64::MAX)) as u64
+}
+
+#[allow(dead_code)]
+fn may_grow_after(l: Look, heaps: Option<u64>, slabs: u64, bytes: u64) -> bool {
+    grow_room_after(l, heaps, slabs) >= bytes
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's

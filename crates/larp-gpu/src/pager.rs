@@ -2606,6 +2606,7 @@ fn elastic_arm(arena: u64) {
 /// `room` free in the texture heaps for the pool's next textures.
 /// If growth cannot use that room, being over target takes precedence
 /// over continued refusals.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn elastic_next(
     budget: u64,
@@ -2618,12 +2619,33 @@ fn elastic_next(
     room: u64,
     target: u64,
 ) -> u64 {
+    elastic_next_with_pressure(budget, base, most, used, refused, calm, card, room, target, 0)
+}
+
+fn next_elastic_calm(prev: u64, refused: u64, pressure: u32) -> u64 {
+    if refused > 0 || pressure > 0 { 0 } else { prev.saturating_add(1) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn elastic_next_with_pressure(
+    budget: u64,
+    base: u64,
+    most: u64,
+    used: u64,
+    refused: u64,
+    calm: u64,
+    card: u64,
+    room: u64,
+    target: u64,
+    pressure: u32,
+) -> u64 {
     // Hold at the ceiling while a step still fits. Falling through there
     // would shrink and then regrow on identical samples above target.
     if refused > 0 && card.saturating_sub(room) + ELASTIC_STEP <= target && budget <= most {
         return budget.saturating_add(ELASTIC_STEP).min(most);
     }
-    if budget > base && ((refused == 0 && calm >= ELASTIC_CALM) || card > target) {
+    let calm_shrink = refused == 0 && calm >= ELASTIC_CALM && pressure == 0;
+    if budget > base && (calm_shrink || card > target) {
         // Never under the pool's use, rounded up to a step.
         let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
         return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
@@ -2640,16 +2662,15 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> (
     if base == 0 || ARENA.arena().1 == 0 {
         return (None, false);
     }
-    let calm = if refused > 0 {
-        ELASTIC_CALM_FRAMES.store(0, Relaxed);
-        0
-    } else {
-        ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
-    };
+    let pressure = crate::cardmem::pressure_level();
+    let calm = next_elastic_calm(ELASTIC_CALM_FRAMES.load(Relaxed), refused, pressure);
+    ELASTIC_CALM_FRAMES.store(calm, Relaxed);
     // No growth while the PC itself is short of memory. Shrinking goes on.
     let most = ELASTIC_MOST.load(Relaxed);
     let low_ram = crate::heaps::low_ram();
-    let next_to = |most, used, budget| elastic_next(budget, base, most, used, refused, calm, card, room, target);
+    let next_to = |most, used, budget| {
+        elastic_next_with_pressure(budget, base, most, used, refused, calm, card, room, target, pressure)
+    };
     let next = |used, budget| next_to(if low_ram { 0 } else { most }, used, budget);
     let (used, budget) = title_use();
     let held = low_ram && next_to(most, used, budget) > budget;
