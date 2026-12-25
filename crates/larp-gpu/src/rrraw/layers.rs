@@ -177,7 +177,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (word == 0xffffffffu || (filled && count == 0u && (flags & 1u) != 0u)) return;
 
     float3 color = samples[id.xy].rgb;
-    if (!all(color > -65000.0 && color < 48.0)) color = 0.0;
+    color = all(color > -65000.0) ? min(color, 65000.0) : 0.0;
+    float strongest = max(color.r, max(color.g, color.b));
+    if (strongest > 48.0) color *= 48.0 / strongest;
     float scale = 1.0;
     if ((word & (1u << 31u)) != 0u) {
         uint tag = (word >> 24u) & 3u;
