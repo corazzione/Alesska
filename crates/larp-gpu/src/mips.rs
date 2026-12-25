@@ -1806,7 +1806,7 @@ fn make_early(hosted: Arc<Hosted>) {
         hosted.not_given_early();
         return;
     }
-    let made = hosted.make_early();
+    let made = crate::texheap::in_early_maker(|| hosted.make_early());
     add(
         match made {
             MadeEarly::Made => EARLY_MADE,

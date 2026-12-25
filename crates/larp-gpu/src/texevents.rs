@@ -431,9 +431,9 @@ pub(crate) struct Hosted {
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
     title: [u32; 14],
-    /// The texture and its bytes on the card, once made; `None` inside:
-    /// the host had no memory for it.
-    made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// The texture, its bytes on the card, and its realized host description,
+    /// once made; `None` inside: the host had no memory for it.
+    made: OnceLock<Option<(ID3D12Resource, u64, D3D12_RESOURCE_DESC)>>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -462,7 +462,7 @@ pub(crate) struct Hosted {
     /// `made` takes it: locked while it is made, so a drain that asks for
     /// the texture meanwhile waits for that making, not makes another
     /// ([`Hosted::make_early`], [`Hosted::texture`]).
-    early: Early<(ID3D12Resource, u64)>,
+    early: Early<(ID3D12Resource, u64, D3D12_RESOURCE_DESC)>,
     /// Where making it early stands, for [`UNDRAINED`].
     early_state: EarlyTrack,
     /// The state each drain leaves it in, where every slot showing it reads
@@ -740,6 +740,8 @@ impl Hosted {
     /// (LarpCity PR #5691: heap compaction.)
     pub(crate) fn moved(&self, texture: ID3D12Resource, bytes: u64) -> Arc<Hosted> {
         let heap = crate::texheap::heap_of(&texture).unwrap_or(0);
+        // SAFETY: a live resource.
+        let desc = unsafe { texture.GetDesc() };
         ALIVE[0].fetch_add(1, Relaxed);
         ALIVE[1].fetch_add(bytes, Relaxed);
         let sized = &ALIVE_BY[size_class(bytes)];
@@ -747,7 +749,7 @@ impl Hosted {
         sized[1].fetch_add(bytes, Relaxed);
         MADE[self.kind].fetch_add(1, Relaxed);
         let moved = self.remade(heap);
-        let _ = moved.made.set(Some((texture, bytes)));
+        let _ = moved.made.set(Some((texture, bytes, desc)));
         Arc::new(moved)
     }
 
@@ -791,10 +793,11 @@ impl Hosted {
         self.present.swap(present, Relaxed)
     }
 
-    /// The texture, made now if none needed it before (`by`: who asks; one
-    /// that asks while another makes it waits for that one's). `None`:
-    /// the host had no memory for it, and has none at any later ask.
-    pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+    /// The texture and its realized host description, made now if none needed
+    /// it before (`by`: who asks; one that asks while another makes it waits
+    /// for that one's). `None`: the host had no memory for it, and has none at
+    /// any later ask.
+    pub(crate) fn texture_with_desc(&self, by: Maker) -> Option<(&ID3D12Resource, &D3D12_RESOURCE_DESC)> {
         // Both early SRVs (including cache hits) and loaded resource objects
         // pass here. Mark before handing out the resource, even on failure.
         if matches!(by, Maker::Slot) && !self.ready() {
@@ -814,7 +817,14 @@ impl Hosted {
                 made
             })
             .as_ref()
-            .map(|(texture, _)| texture)
+            .map(|(texture, _, desc)| (texture, desc))
+    }
+
+    /// The texture, made now if none needed it before (`by`: who asks; one
+    /// that asks while another makes it waits for that one's). `None`:
+    /// the host had no memory for it, and has none at any later ask.
+    pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+        self.texture_with_desc(by).map(|(texture, _)| texture)
     }
 
     /// Makes the texture ahead of the drain that needs it (`crate::mips`'s
@@ -849,7 +859,7 @@ impl Hosted {
         self.early_state.drained(&UNDRAINED);
     }
 
-    fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
+    fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64, D3D12_RESOURCE_DESC)> {
         let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
         let (texture, bytes) = crate::resource::placed_host_texture(&self.title)?;
         // SAFETY: a live resource. Its allocation size was already returned by the allocator.
@@ -877,17 +887,17 @@ impl Hosted {
         // For the heaps' compaction (`crate::mips` `compact`).
         // (LarpCity PR #5691.)
         self.heap.store(crate::texheap::heap_of(&texture).unwrap_or(0), Relaxed);
-        Some((texture, bytes))
+        Some((texture, bytes, made))
     }
 
     /// The texture if it was made.
     pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
-        self.made.get()?.as_ref().map(|(texture, _)| texture)
+        self.made.get()?.as_ref().map(|(texture, _, _)| texture)
     }
 
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
-        self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
+        self.made.get()?.as_ref().map(|(_, bytes, _)| *bytes)
     }
 
     /// The host had no memory for it (it never will).
@@ -1125,7 +1135,7 @@ impl Drop for Hosted {
         // (One made early that `made` never took is retired as made.)
         let early = self.early.close();
         // (One that left before any needed it was never made.)
-        let Some((texture, bytes)) = self.made.take().flatten().or(early) else { return };
+        let Some((texture, bytes, _)) = self.made.take().flatten().or(early) else { return };
         ALIVE[0].fetch_sub(1, Relaxed);
         ALIVE[1].fetch_sub(bytes, Relaxed);
         let by = &ALIVE_BY[size_class(bytes)];
@@ -3968,17 +3978,34 @@ pub(crate) fn record_as_made(handle: u64) {
     }
 }
 
+/// After the drain made the due slots again: any still due was not made
+/// (no shader-visible heap has the handle: every other making ends the hold),
+/// and the hold is given up under a single [`HELD`] lock acquisition.
+pub(crate) fn tried_batch(handles: &[u64]) {
+    if handles.is_empty() || HOLDING.load(Relaxed) == 0 {
+        return;
+    }
+    let mut held = held();
+    let mut removed = 0u64;
+    for &handle in handles {
+        if held.get(&handle).is_some_and(|h| h.due)
+            && let Some(h) = held.remove(&handle)
+        {
+            removed += 1;
+            h.given_up(GAVE_UP_NOT_MADE);
+        }
+    }
+    if removed > 0 {
+        HOLDING.fetch_sub(removed, Relaxed);
+    }
+}
+
 /// After the drain made the due slot at `handle` again: one still due was
 /// not made (no shader-visible heap has the handle: every other making
 /// ends the hold), and the hold is given up.
+#[allow(dead_code)]
 pub(crate) fn tried(handle: u64) {
-    let mut held = held();
-    if held.get(&handle).is_some_and(|h| h.due)
-        && let Some(h) = held.remove(&handle)
-    {
-        HOLDING.fetch_sub(1, Relaxed);
-        h.given_up(GAVE_UP_NOT_MADE);
-    }
+    tried_batch(&[handle]);
 }
 
 /// Diagnostics: the drain's makings of due slots took `us`.

@@ -5404,7 +5404,7 @@ fn make_event_found(
     };
     // (Made here if neither the texture thread nor a drain needed it yet;
     // none: the host had no memory for it.)
-    let Some(texture) = hosted.texture(crate::texevents::Maker::Slot) else {
+    let Some((texture, tex_desc)) = hosted.texture_with_desc(crate::texevents::Maker::Slot) else {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
@@ -5423,7 +5423,7 @@ fn make_event_found(
         crate::residency::settle(texture);
     };
     let create = |cpu| {
-        let Some(desc) = event_srv(texture, &words) else {
+        let Some(desc) = event_srv_desc(tex_desc, &words) else {
             #[cfg(feature = "diagnostics")]
             crate::nullviews::made(crate::nullviews::REFUSED);
             return None;
@@ -5462,12 +5462,16 @@ fn make_event_found(
 
 /// Preview and publication must accept exactly the same views and fix up
 /// the format identically. A refusal is safe to publish as a null slot.
-fn event_srv(texture: &ID3D12Resource, words: &[u32; 10]) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+fn event_srv_desc(shape: &D3D12_RESOURCE_DESC, words: &[u32; 10]) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
     let mut desc = srv_desc(words);
+    (fits(shape, Some(&mut desc.Format), false, &[]) && in_texture_desc(shape, &view_words(&desc), 4, false))
+        .then_some(desc)
+}
+
+fn event_srv(texture: &ID3D12Resource, words: &[u32; 10]) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
     // SAFETY: the hosted texture stays live through descriptor construction.
     let shape = unsafe { texture.GetDesc() };
-    (fits(&shape, Some(&mut desc.Format), false, &[]) && in_texture_desc(&shape, &view_words(&desc), 4, false))
-        .then_some(desc)
+    event_srv_desc(&shape, words)
 }
 
 /// Prime vkd3d-proton's per-resource view cache without publishing a title

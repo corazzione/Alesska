@@ -2205,6 +2205,15 @@ fn put_outside<W, M>(
 /// the writers' epoch or under the shard's lock. A writer that still finds them
 /// as they were is ahead of the cut or the take of every submission made
 /// since they moved, so its bytes land before what the card writes there.
+fn thread_prof_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_THREAD_PROF")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 fn written_in_place(
     shard: &Mutex<Shard>,
     index: usize,
@@ -2228,7 +2237,29 @@ fn written_in_place(
                 if moved() {
                     return Put::OwnMoved;
                 }
-                take(a, dst, len);
+                if thread_prof_enabled() {
+                    let t0 = std::time::Instant::now();
+                    take(a, dst, len);
+                    let elapsed = t0.elapsed();
+                    if elapsed >= std::time::Duration::from_millis(1) {
+                        static LOGGED: AtomicUsize = AtomicUsize::new(0);
+                        if LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
+                            #[cfg(windows)]
+                            let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+                            #[cfg(not(windows))]
+                            let tid = 0u32;
+                            tracing::info!(
+                                "direct_write slow: len={} ms={:.2} lane={} tid={}",
+                                len,
+                                elapsed.as_secs_f64() * 1e3,
+                                index,
+                                tid
+                            );
+                        }
+                    }
+                } else {
+                    take(a, dst, len);
+                }
                 Put::Done
             },
             |stripes| {

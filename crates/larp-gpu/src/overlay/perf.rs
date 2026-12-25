@@ -234,6 +234,142 @@ fn process_threads(mut buf: &[u8], me: u32) -> Vec<(u32, u64)> {
     Vec::new()
 }
 
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn thread_prof_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_THREAD_PROF")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn snapshot_process_threads() -> Vec<(u32, u64)> {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
+    }
+
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
+    static BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    let mut buf = BUF.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if buf.len() < 256 * 1024 {
+        buf.resize(256 * 1024, 0);
+    }
+    let mut ret_len = 0u32;
+    for _ in 0..4 {
+        // SAFETY: querying SystemProcessInformation into a reusable buffer.
+        let st = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut ret_len,
+            )
+        };
+        if st >= 0 {
+            // SAFETY: plain process ID query.
+            let me = unsafe { GetCurrentProcessId() };
+            return process_threads(&buf[..ret_len as usize], me);
+        }
+        if st == STATUS_INFO_LENGTH_MISMATCH {
+            let next_len = (ret_len as usize).max(buf.len() * 2).min(32 * 1024 * 1024);
+            buf.resize(next_len, 0);
+        } else {
+            break;
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn thread_label(tid: u32) -> (String, i32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::System::Threading::{
+        GetThreadDescription, GetThreadPriority, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: plain query handle for thread description and priority; always closed.
+    unsafe {
+        let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
+        if h.is_null() {
+            return (String::new(), 0);
+        }
+        let prio = GetThreadPriority(h);
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        let name = if GetThreadDescription(h, &mut raw) >= 0 && !raw.is_null() {
+            let mut len = 0usize;
+            while *raw.add(len) != 0 && len < 128 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(raw, len));
+            LocalFree(raw.cast());
+            s
+        } else {
+            String::new()
+        };
+        CloseHandle(h);
+        (name, prio)
+    }
+}
+
+/// Opt-in (`LARP_THREAD_PROF=1`): logs the Top 12 busiest CPU threads in the
+/// current process every 5 s (called from `host::Meter`).
+pub(crate) fn thread_prof_line() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        use std::sync::Mutex;
+        if !thread_prof_enabled() {
+            return;
+        }
+        static PREV: Mutex<Option<(Instant, Vec<(u32, u64)>)>> = Mutex::new(None);
+        let now = Instant::now();
+        let cur = snapshot_process_threads();
+        let mut guard = PREV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((prev_at, prev)) = guard.replace((now, cur.clone())) else {
+            return;
+        };
+        drop(guard);
+        let wall = now.duration_since(prev_at).as_secs_f64() * 1e7;
+        if wall <= 0.0 {
+            return;
+        }
+        let mut deltas: Vec<(u32, f64)> = cur
+            .iter()
+            .filter_map(|&(tid, t)| {
+                let before = prev.iter().find(|p| p.0 == tid)?.1;
+                let dt = t.saturating_sub(before);
+                (dt > 0).then(|| (tid, (dt as f64 * 100.0 / wall).clamp(0.0, 100.0)))
+            })
+            .collect();
+        deltas.sort_by(|a, b| b.1.total_cmp(&a.1));
+        deltas.truncate(12);
+        if deltas.is_empty() {
+            return;
+        }
+        let mut out = String::new();
+        for (i, (tid, pct)) in deltas.into_iter().enumerate() {
+            if i > 0 {
+                out.push_str(" | ");
+            }
+            let (name, prio) = thread_label(tid);
+            use std::fmt::Write;
+            let _ = write!(out, "#{} tid={} prio={} name={:?} pct={:.1}%", i + 1, tid, prio, name, pct);
+        }
+        tracing::info!("thread_prof ({:.1}s): {}", now.duration_since(prev_at).as_secs_f64(), out);
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn thread_sample_matches_the_process_id_and_stays_within_its_record() {

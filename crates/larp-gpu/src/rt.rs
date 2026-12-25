@@ -4129,6 +4129,7 @@ struct Job {
 /// out to `shadow::wide_for_each`.
 const PARALLEL_SIZE_MIN: usize = 16;
 
+#[allow(dead_code)]
 fn parse_rt_opt_in(raw: Option<&str>) -> bool {
     matches!(
         raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
@@ -4137,13 +4138,13 @@ fn parse_rt_opt_in(raw: Option<&str>) -> bool {
 }
 
 fn parse_rt_parallel_sizing(raw: Option<&str>) -> bool {
-    parse_rt_opt_in(raw)
+    rt_default_on(raw)
 }
 
-/// Opt-in: whether `built()` and `rehydrated()` parallelize
+/// Whether `built()` and `rehydrated()` parallelize
 /// `GetRaytracingAccelerationStructurePrebuildInfo` across `shadow::wide_for_each` for batches
-/// of at least [`PARALLEL_SIZE_MIN`] descriptions (`LARP_RT_PARALLEL_SIZING`, default off;
-/// `1`/`on`/`true`/`yes` enables).
+/// of at least [`PARALLEL_SIZE_MIN`] descriptions (`LARP_RT_PARALLEL_SIZING`, default on;
+/// `0`/`off`/`false`/`no` disables).
 fn rt_parallel_sizing_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_rt_parallel_sizing(std::env::var("LARP_RT_PARALLEL_SIZING").ok().as_deref()))
@@ -4161,10 +4162,10 @@ fn rt_span_cache_enabled() -> bool {
     *ON.get_or_init(|| parse_rt_span_cache(std::env::var("LARP_RT_SPAN_CACHE").ok().as_deref()))
 }
 
-/// Opt-in: build rehydrated BLASes with `PREFER_FAST_BUILD` instead of `PREFER_FAST_TRACE`
-/// when `LARP_RT_REHYDRATE_FAST_BUILD=1/on/true/yes` (default off).
+/// Build rehydrated BLASes with `PREFER_FAST_BUILD` instead of `PREFER_FAST_TRACE`
+/// by default (`LARP_RT_REHYDRATE_FAST_BUILD=0|off|false|no` disables).
 fn parse_rehydrate_fast_build(raw: Option<&str>) -> bool {
-    parse_rt_opt_in(raw)
+    rt_default_on(raw)
 }
 
 fn rehydrate_fast_build() -> bool {
@@ -11482,11 +11483,11 @@ mod wave2_rt_tests {
 
     #[test]
     fn rt_parallel_sizing_and_span_cache_env_parsing() {
-        for off in [None, Some(""), Some("0"), Some("off"), Some("FALSE"), Some(" no ")] {
-            assert!(!super::parse_rt_parallel_sizing(off), "parallel sizing should default off for {off:?}");
+        for on in [None, Some(""), Some("1"), Some("on"), Some("TRUE"), Some(" yes ")] {
+            assert!(super::parse_rt_parallel_sizing(on), "parallel sizing should default on for {on:?}");
         }
-        for on in [Some("1"), Some("on"), Some("TRUE"), Some(" yes ")] {
-            assert!(super::parse_rt_parallel_sizing(on), "parallel sizing should enable for {on:?}");
+        for off in [Some("0"), Some("off"), Some("FALSE"), Some(" no ")] {
+            assert!(!super::parse_rt_parallel_sizing(off), "parallel sizing should disable for {off:?}");
         }
         for on in [None, Some(""), Some("1"), Some("on"), Some("TRUE"), Some(" yes ")] {
             assert!(super::parse_rt_span_cache(on), "span cache should default on for {on:?}");
@@ -11511,9 +11512,9 @@ mod wave2_rt_tests {
     }
 
     #[test]
-    fn parse_rehydrate_fast_build_defaults_off_and_honors_enable() {
-        assert!(!super::parse_rehydrate_fast_build(None));
-        assert!(!super::parse_rehydrate_fast_build(Some("")));
+    fn parse_rehydrate_fast_build_defaults_on_and_honors_disable() {
+        assert!(super::parse_rehydrate_fast_build(None));
+        assert!(super::parse_rehydrate_fast_build(Some("")));
         assert!(!super::parse_rehydrate_fast_build(Some("0")));
         assert!(!super::parse_rehydrate_fast_build(Some("off")));
         assert!(!super::parse_rehydrate_fast_build(Some("FALSE")));

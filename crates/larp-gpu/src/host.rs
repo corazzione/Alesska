@@ -14732,10 +14732,10 @@ impl Host {
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
-            for handle in due {
+            for &handle in &due {
                 crate::descriptor::mirror_now(handle);
-                crate::texevents::tried(handle);
             }
+            crate::texevents::tried_batch(&due);
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
         // Last, so that a slot held on a released texture is flipped
@@ -15173,10 +15173,7 @@ impl Host {
         let (gpu_holds, _gpu_bytes) = dedup_buffers_by_key(
             gpu_holds,
             |(buffer, _)| buffer.as_raw() as usize,
-            |(buffer, _)| {
-                // SAFETY: live D3D12 buffer resource.
-                usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX)
-            },
+            |_| 0,
         );
         for hold in gpu_holds {
             retire(hold);
@@ -22996,6 +22993,7 @@ impl Meter {
             self.intervals_line();
             crate::submitahead::line(frames);
             crate::reflex::line();
+            crate::overlay::perf::thread_prof_line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
