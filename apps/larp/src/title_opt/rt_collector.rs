@@ -80,12 +80,150 @@ larp_rt_collector_prefetch_end:
 unsafe extern "C" {
     static larp_rt_collector_prefetch_begin: u8;
     static larp_rt_collector_prefetch_end: u8;
+    static larp_rt_collector_prefetch_v2_begin: u8;
+    static larp_rt_collector_prefetch_v2_end: u8;
+    static larp_rt_rbp_warm_begin: u8;
+    static larp_rt_rbp_warm_end: u8;
+    static larp_rt_rbp_loop_begin: u8;
+    static larp_rt_rbp_loop_end: u8;
+    static larp_rt_emit_prefetchw_begin: u8;
+    static larp_rt_emit_prefetchw_end: u8;
 }
+
+// Patch A: inline trivial `0x4ee1290` (`mov eax, [rip + 0x28cd1fe]; ret`) inside the
+// 116-byte (`0x74`) AVX2 copy loop at `0x0029_26B0` and prefetch 4 structs ahead.
+const PATCH_A_GUARD_RVA: usize = 0x04EE_1290;
+const PATCH_A_GUARD_BYTES: [u8; 7] = [0x8B, 0x05, 0xFE, 0xD1, 0x8C, 0x02, 0xC3];
+const PATCH_A_RVA: usize = 0x0029_26B0;
+const PATCH_A_EXPECTED: [u8; 16] = [
+    0x48, 0x83, 0xEC, 0x20, 0xC5, 0xF8, 0x77, 0xE8, 0xD4, 0xEB, 0xC4, 0x04, 0x48, 0x83, 0xC4, 0x20,
+];
+const PATCH_A_BYTES: [u8; 16] = [
+    0x8B, 0x05, 0xDE, 0xBD, 0x51, 0x07, // mov eax, dword ptr [rip + 0x0751bdde] -> 0x1477ae494
+    0x41, 0x0F, 0x18, 0x8F, 0xD0, 0x01, 0x00, 0x00, // prefetcht0 [r15 + 0x1d0]
+    0x66, 0x90, // nop2
+];
+
+// Patch B1/B2: prefetch `#1` inner 64B matrix/bounds array (`rbp`, 104/600 samples = 17.3%).
+const PATCH_B1_RVA: usize = 0x0326_44F4;
+const PATCH_B1_EXPECTED: [u8; 10] = [0x48, 0x8D, 0x82, 0x98, 0x02, 0x00, 0x00, 0x48, 0x8B, 0x28];
+const PATCH_B2_RVA: usize = 0x0326_48E1;
+const PATCH_B2_EXPECTED: [u8; 11] = [0xC5, 0xF8, 0x28, 0x45, 0x20, 0xC4, 0xE2, 0x79, 0x18, 0x4D, 0x1C];
+
+// Patch D: write-allocate prefetch for `#5` emit buffer (`0x04E9_3CC8`, 19/600 samples = 3.2%).
+const PATCH_D_RVA: usize = 0x04E9_3CC8;
+const PATCH_D_EXPECTED: [u8; 11] = [0x4B, 0x8D, 0x34, 0x5B, 0x48, 0xC1, 0xE6, 0x05, 0x48, 0x01, 0xC6];
+
+core::arch::global_asm!(
+    r"
+    .text
+    .globl larp_rt_collector_prefetch_v2_begin
+    .globl larp_rt_collector_prefetch_v2_end
+larp_rt_collector_prefetch_v2_begin:
+    mov [rsp + 0xa8], rcx
+    mov ecx, r15d
+    sub ecx, ebp
+    test eax, eax
+    cmovne ecx, ebp
+    sub ecx, edx
+    jbe 1f
+    cmp ecx, {lookahead}
+    jbe 1f
+    prefetcht0 [rdi + r14*8 + {lookahead_bytes}]
+    mov rcx, [rdi + r14*8 + {lookahead_bytes}]
+    test rcx, rcx
+    jz 1f
+    prefetcht0 [rcx]
+    prefetcht0 [rcx + 0xc0]
+    prefetcht0 [rcx + 0x138]
+    prefetcht0 [rcx + 0x2a8]
+1:
+    mov ecx, r15d
+    sub ecx, ebp
+    test eax, eax
+    cmovne ecx, ebp
+    sub ecx, edx
+    jbe 2f
+    cmp ecx, 2
+    jbe 2f
+    mov rcx, [rdi + r14*8 + {mid_bytes}]
+    cmp rcx, 0x10000
+    jb 2f
+    mov rcx, [rcx + 0x08]
+    cmp rcx, 0x10000
+    jb 2f
+    prefetcht0 [rcx + 0x50]
+2:
+    mov rcx, [rsp + 0xa8]
+    test rcx, rcx
+    ret
+larp_rt_collector_prefetch_v2_end:
+
+    .globl larp_rt_rbp_warm_begin
+    .globl larp_rt_rbp_warm_end
+larp_rt_rbp_warm_begin:
+    lea rax, [rdx + 0x298]
+    mov rbp, [rax]
+    prefetcht0 [rbp]
+    prefetcht0 [rbp + 0x40]
+    prefetcht0 [rbp + 0x80]
+    prefetcht0 [rbp + 0xc0]
+    ret
+larp_rt_rbp_warm_end:
+
+    .globl larp_rt_rbp_loop_begin
+    .globl larp_rt_rbp_loop_end
+larp_rt_rbp_loop_begin:
+    prefetcht0 [rbp + 0x100]
+    prefetcht0 [rbp + 0x140]
+    vmovaps xmm0, [rbp + 0x20]
+    vbroadcastss xmm1, [rbp + 0x1c]
+    ret
+larp_rt_rbp_loop_end:
+
+    .globl larp_rt_emit_prefetchw_begin
+    .globl larp_rt_emit_prefetchw_end
+larp_rt_emit_prefetchw_begin:
+    lea rsi, [r11 + r11*2]
+    shl rsi, 5
+    add rsi, rax
+    prefetchw [rsi + 0x180]
+    ret
+larp_rt_emit_prefetchw_end:
+    ",
+    lookahead = const LOOKAHEAD,
+    lookahead_bytes = const LOOKAHEAD * RECORD_BYTES,
+    mid_bytes = const 2 * RECORD_BYTES,
+);
 
 fn stub() -> &'static [u8] {
     let begin = &raw const larp_rt_collector_prefetch_begin;
     let end = &raw const larp_rt_collector_prefetch_end;
     // SAFETY: both symbols delimit the single immutable assembly routine above.
+    unsafe { std::slice::from_raw_parts(begin, end.addr() - begin.addr()) }
+}
+
+fn stub_v2() -> &'static [u8] {
+    let begin = &raw const larp_rt_collector_prefetch_v2_begin;
+    let end = &raw const larp_rt_collector_prefetch_v2_end;
+    unsafe { std::slice::from_raw_parts(begin, end.addr() - begin.addr()) }
+}
+
+fn stub_rbp_warm() -> &'static [u8] {
+    let begin = &raw const larp_rt_rbp_warm_begin;
+    let end = &raw const larp_rt_rbp_warm_end;
+    unsafe { std::slice::from_raw_parts(begin, end.addr() - begin.addr()) }
+}
+
+fn stub_rbp_loop() -> &'static [u8] {
+    let begin = &raw const larp_rt_rbp_loop_begin;
+    let end = &raw const larp_rt_rbp_loop_end;
+    unsafe { std::slice::from_raw_parts(begin, end.addr() - begin.addr()) }
+}
+
+fn stub_emit_prefetchw() -> &'static [u8] {
+    let begin = &raw const larp_rt_emit_prefetchw_begin;
+    let end = &raw const larp_rt_emit_prefetchw_end;
     unsafe { std::slice::from_raw_parts(begin, end.addr() - begin.addr()) }
 }
 
@@ -131,6 +269,85 @@ pub(super) fn install(base: usize, info: &larp_pe::ImageInfo) {
         ),
         Err(e) => tracing::warn!("RT collector prefetch skipped: {e}"),
     }
+}
+
+fn verify_exact_span(base: usize, info: &larp_pe::ImageInfo, rva: usize, expected: &[u8]) -> Result<(), String> {
+    if !info.sections.iter().any(|section| {
+        section.characteristics & 0x2000_0000 != 0
+            && rva >= section.rva as usize
+            && rva + expected.len() <= section.rva as usize + section.virtual_size as usize
+    }) {
+        return Err(format!("site {rva:#x} outside executable image"));
+    }
+    // SAFETY: checked executable section of the matching mapped image.
+    let actual = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
+    if actual != expected {
+        return Err(format!("bytes changed at {rva:#x}"));
+    }
+    let mut spans = [(rva as u64, (rva + expected.len()) as u64, None)];
+    verify_image_spans(base, info, &mut spans)
+}
+
+pub(super) fn install_v2(base: usize, info: &larp_pe::ImageInfo) {
+    // Patch C: 2-stage +4/+2 chase-prefetch inside `0x3262703`.
+    let mut patch_c_ok = false;
+    if let Err(e) = verify_loop(base, info) {
+        tracing::warn!("RT collector v2 Patch C skipped: {e}");
+    } else {
+        match unsafe { larp_loader::call_stub(base + SITE, &ORIGINAL, stub_v2()) } {
+            Ok(()) => patch_c_ok = true,
+            Err(e) => tracing::warn!("RT collector v2 Patch C skipped: {e}"),
+        }
+    }
+
+    // Patch A: inline `0x4ee1290` + prefetch `[r15 + 0x1d0]` at `0x0029_26B0`.
+    let mut patch_a_ok = false;
+    match verify_exact_span(base, info, PATCH_A_GUARD_RVA, &PATCH_A_GUARD_BYTES)
+        .and_then(|()| verify_exact_span(base, info, PATCH_A_RVA, &PATCH_A_EXPECTED))
+    {
+        Ok(()) => match unsafe { larp_loader::patch(base + PATCH_A_RVA, &PATCH_A_EXPECTED, &PATCH_A_BYTES) } {
+            Ok(()) => patch_a_ok = true,
+            Err(e) => tracing::warn!("RT collector v2 Patch A failed: {e}"),
+        },
+        Err(e) => tracing::warn!("RT collector v2 Patch A skipped: {e}"),
+    }
+
+    // Patch B1/B2: prefetch `#1` inner 64B array (`rbp`) at `0x0326_44F4` and `0x0326_48E1`.
+    let mut patch_b1_ok = false;
+    match verify_exact_span(base, info, PATCH_B1_RVA, &PATCH_B1_EXPECTED) {
+        Ok(()) => match unsafe { larp_loader::call_stub(base + PATCH_B1_RVA, &PATCH_B1_EXPECTED, stub_rbp_warm()) } {
+            Ok(()) => patch_b1_ok = true,
+            Err(e) => tracing::warn!("RT collector v2 Patch B1 failed: {e}"),
+        },
+        Err(e) => tracing::warn!("RT collector v2 Patch B1 skipped: {e}"),
+    }
+    let mut patch_b2_ok = false;
+    match verify_exact_span(base, info, PATCH_B2_RVA, &PATCH_B2_EXPECTED) {
+        Ok(()) => match unsafe { larp_loader::call_stub(base + PATCH_B2_RVA, &PATCH_B2_EXPECTED, stub_rbp_loop()) } {
+            Ok(()) => patch_b2_ok = true,
+            Err(e) => tracing::warn!("RT collector v2 Patch B2 failed: {e}"),
+        },
+        Err(e) => tracing::warn!("RT collector v2 Patch B2 skipped: {e}"),
+    }
+
+    // Patch D: `prefetchw [rsi + 0x180]` inside `#5` emit buffer at `0x04E9_3CC8`.
+    let mut patch_d_ok = false;
+    match verify_exact_span(base, info, PATCH_D_RVA, &PATCH_D_EXPECTED) {
+        Ok(()) => match unsafe { larp_loader::call_stub(base + PATCH_D_RVA, &PATCH_D_EXPECTED, stub_emit_prefetchw()) } {
+            Ok(()) => patch_d_ok = true,
+            Err(e) => tracing::warn!("RT collector v2 Patch D failed: {e}"),
+        },
+        Err(e) => tracing::warn!("RT collector v2 Patch D skipped: {e}"),
+    }
+
+    tracing::info!(
+        patch_a = patch_a_ok,
+        patch_b1 = patch_b1_ok,
+        patch_b2 = patch_b2_ok,
+        patch_c = patch_c_ok,
+        patch_d = patch_d_ok,
+        "RT collector v2 installed (LARP_RT_COLLECTOR_V2=1)"
+    );
 }
 
 #[cfg(test)]
@@ -526,5 +743,78 @@ larp_rt_collector_run_excerpt:
                 .iter()
                 .all(|i| i.near_branch_target() == restore.ip())
         );
+    }
+
+    #[test]
+    fn rt_collector_v2_preserves_walk_and_decodes_patches() {
+        use iced_x86::{Decoder, DecoderOptions, Mnemonic, Register};
+
+        // Patch A: decode at 0x1402926b0 and confirm mov eax, [0x1477ae494]; prefetcht0 [r15+0x1d0]; nop.
+        let insns: Vec<_> = Decoder::with_ip(64, &PATCH_A_BYTES, 0x1402_926b0, DecoderOptions::NONE)
+            .iter()
+            .collect();
+        assert_eq!(insns.len(), 3, "{insns:?}");
+        assert_eq!(insns[0].mnemonic(), Mnemonic::Mov);
+        assert_eq!(insns[0].op0_register(), Register::EAX);
+        assert_eq!(insns[0].memory_displacement64(), 0x1477_ae494);
+        assert_eq!(insns[1].mnemonic(), Mnemonic::Prefetcht0);
+        assert_eq!(insns[1].memory_base(), Register::R15);
+        assert_eq!(insns[1].memory_displacement64(), 0x1d0);
+        assert_eq!(insns[2].mnemonic(), Mnemonic::Nop);
+
+        // Verify helper stubs end with ret and carry expected prefetch instructions.
+        for (name, bytes, want) in [
+            ("b1", stub_rbp_warm(), Mnemonic::Prefetcht0),
+            ("b2", stub_rbp_loop(), Mnemonic::Prefetcht0),
+            ("d", stub_emit_prefetchw(), Mnemonic::Prefetchw),
+        ] {
+            let dec: Vec<_> = Decoder::new(64, bytes, DecoderOptions::NONE).iter().collect();
+            assert_eq!(dec.last().unwrap().mnemonic(), Mnemonic::Ret, "{name}");
+            assert!(dec.iter().any(|i| i.mnemonic() == want), "{name} missing {want:?}");
+        }
+
+        // Differential test for stub_v2 using real heap-backed dummy entities.
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let originals = Excerpt::new(None);
+        let candidate = Excerpt::new(Some(stub_v2()));
+        let sub = Box::new([0u64; 16]);
+        let mut ents: Vec<[u64; 96]> = vec![[0u64; 96]; 24];
+        for e in &mut ents {
+            e[1] = sub.as_ptr() as u64; // +0x08 -> valid readable struct
+        }
+        for first in 0..=12 {
+            for second in 0..=12 {
+                let total = first + second;
+                let records: Vec<[u64; 3]> = (0..total)
+                    .map(|i| {
+                        let ptr = if i % 7 == 5 { 0 } else { ents[i as usize].as_ptr() as u64 };
+                        [ptr, 0x1234, u64::from(i)]
+                    })
+                    .collect();
+                for i in 0..total {
+                    let in_first = i < first;
+                    let (records_ptr, index) = if in_first {
+                        (records.as_ptr(), i)
+                    } else {
+                        (records[first as usize..].as_ptr(), i - first)
+                    };
+                    let input = Inputs {
+                        records: records_ptr,
+                        index,
+                        global: i,
+                        first,
+                        total,
+                        selector: u32::from(in_first) << 4,
+                        vector: [0x5a; 32],
+                        poison: !records[i as usize][0],
+                    };
+                    let old = originals.run(&input);
+                    let new = candidate.run(&input);
+                    assert_eq!(old, new, "v2 first={first}, second={second}, index={i}");
+                }
+            }
+        }
     }
 }

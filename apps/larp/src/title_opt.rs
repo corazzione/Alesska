@@ -1551,6 +1551,7 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
     let tanf_on = env_default_on("LARP_FAST_TANF");
     let scan_on = env_default_on("LARP_FAST_SCAN_4DA9EC0");
     let rt_prefetch_on = env_default_on("LARP_RT_COLLECTOR_PREFETCH");
+    let rt_collector_v2_on = rt_prefetch_on && env_default_on("LARP_RT_COLLECTOR_V2");
     let priority_scan_on = env_default_on("LARP_FAST_SCAN_4D9D9F0");
     let entity_scan_on = env_default_on("LARP_FAST_ENTITY_SCAN_227A320");
     PSO_CACHE_VERIFY.store(pso_verify, Ordering::Release);
@@ -1562,9 +1563,10 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
         LARP_FAST_TANF = u8::from(tanf_on),
         LARP_FAST_SCAN_4DA9EC0 = u8::from(scan_on),
         LARP_RT_COLLECTOR_PREFETCH = u8::from(rt_prefetch_on),
+        LARP_RT_COLLECTOR_V2 = u8::from(rt_collector_v2_on),
         LARP_FAST_SCAN_4D9D9F0 = u8::from(priority_scan_on),
         LARP_FAST_ENTITY_SCAN_227A320 = u8::from(entity_scan_on),
-        "larp::title_opt: LARP_PSO_CACHE={} LARP_PSO_CACHE_VERIFY={} LARP_CAS_TO_LOCK_ADD={} LARP_DIV4_PATCH={} LARP_FAST_TANF={} LARP_FAST_SCAN_4DA9EC0={} LARP_RT_COLLECTOR_PREFETCH={} LARP_FAST_SCAN_4D9D9F0={} LARP_FAST_ENTITY_SCAN_227A320={}",
+        "larp::title_opt: LARP_PSO_CACHE={} LARP_PSO_CACHE_VERIFY={} LARP_CAS_TO_LOCK_ADD={} LARP_DIV4_PATCH={} LARP_FAST_TANF={} LARP_FAST_SCAN_4DA9EC0={} LARP_RT_COLLECTOR_PREFETCH={} LARP_RT_COLLECTOR_V2={} LARP_FAST_SCAN_4D9D9F0={} LARP_FAST_ENTITY_SCAN_227A320={}",
         u8::from(pso_on),
         u8::from(pso_verify),
         u8::from(cas_on),
@@ -1572,6 +1574,7 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
         u8::from(tanf_on),
         u8::from(scan_on),
         u8::from(rt_prefetch_on),
+        u8::from(rt_collector_v2_on),
         u8::from(priority_scan_on),
         u8::from(entity_scan_on),
     );
@@ -1677,7 +1680,11 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
         install_fast_scan_4da9ec0(base);
     }
     if rt_prefetch_on {
-        rt_collector::install(base, info);
+        if rt_collector_v2_on {
+            rt_collector::install_v2(base, info);
+        } else {
+            rt_collector::install(base, info);
+        }
     }
     if priority_scan_on {
         priority_scan::install(base, info);
