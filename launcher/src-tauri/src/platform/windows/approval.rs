@@ -31,13 +31,13 @@ use windows::core::{HSTRING, PCWSTR, w};
 /// How long an approval stays valid after Apply, the Windows prompt included.
 pub(crate) const APPROVAL_TTL_SECS: u64 = 5 * 60;
 /// Machine-wide, so helpers of different users and sessions exclude each other.
-pub(crate) const HELPER_LOCK: &str = r"Global\VODKA-PcSetup-Helper";
+pub(crate) const HELPER_LOCK: &str = r"Global\Alesska-PcSetup-Helper";
 /// How long a helper waits for another one to finish.
 pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(30);
 
-const PARENT: PCWSTR = w!(r"Software\VODKA\PcSetup");
+const PARENT: PCWSTR = w!(r"Software\Alesska\PcSetup");
 const APPROVALS: PCWSTR = w!("Approvals");
-const APPROVALS_PATH: &str = r"Software\VODKA\PcSetup\Approvals";
+const APPROVALS_PATH: &str = r"Software\Alesska\PcSetup\Approvals";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

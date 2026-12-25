@@ -365,7 +365,7 @@ fn install(base: &Path, cancel: &CancellationToken) -> Result<Option<PathBuf>> {
         .read_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(900))
         .user_agent(format!(
-            "VODKA-Launcher/{}",
+            "Alesska-Launcher/{}",
             crate::updater::CURRENT_VERSION
         ))
         .build()?;

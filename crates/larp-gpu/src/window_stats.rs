@@ -105,7 +105,7 @@ pub(crate) fn format_title(
     frame: FrameStats,
 ) -> String {
     if !show_stats {
-        return format!("{title}  |  VODKA-RDNA");
+        return format!("{title}  |  Alesska");
     }
     if metrics.is_empty() {
         return title.to_owned();
@@ -127,7 +127,7 @@ pub(crate) fn format_title(
 
     let mut sections = Vec::new();
     if metrics.fps {
-        sections.push(format!("VODKA-RDNA {:.0} FPS", frame.fps));
+        sections.push(format!("Alesska {:.0} FPS", frame.fps));
     }
     if metrics.frame_time {
         sections.push(format!("{:.1} ms/frame", frame.frame_ms));
@@ -633,7 +633,7 @@ mod tests {
                 },
                 frame
             ),
-            "GTA6-testing  |  VODKA-RDNA 60 FPS  |  16.7 ms/frame  |  1074 draws/frame  |  CPU 40%  |  RAM 25% (8.0/32.0)  |  GPU 92%  |  VRAM 50% (12.0/24.0)  |  2560x1440"
+            "GTA6-testing  |  Alesska 60 FPS  |  16.7 ms/frame  |  1074 draws/frame  |  CPU 40%  |  RAM 25% (8.0/32.0)  |  GPU 92%  |  VRAM 50% (12.0/24.0)  |  2560x1440"
         );
     }
 
@@ -658,7 +658,7 @@ mod tests {
 
         assert_eq!(
             format_title("GTA6-testing", true, metrics, frame),
-            "GTA6-testing  |  VODKA-RDNA 60 FPS  |  1074 draws/frame"
+            "GTA6-testing  |  Alesska 60 FPS  |  1074 draws/frame"
         );
     }
 
@@ -720,7 +720,7 @@ mod tests {
 
         assert_eq!(
             format_title("Americas", false, MetricSelection::default(), frame),
-            "Americas  |  VODKA-RDNA"
+            "Americas  |  Alesska"
         );
     }
 }

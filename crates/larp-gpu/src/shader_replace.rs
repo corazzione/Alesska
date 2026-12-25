@@ -779,7 +779,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
             "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. \
              This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal \
              shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together \
-             from the same complete VODKA release. Folder {}. Affected files: {}",
+             from the same complete Alesska release. Folder {}. Affected files: {}",
             dir.display(), legacy.join(", ")
         ));
     }
@@ -953,7 +953,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         tracing::warn!(
             file = %file.path.display(),
             "shader replacement refused: {why}. \
-             Using the translation. Reinstall with VODKA-Setup.exe or extract the full vodka-win64.zip."
+             Using the translation. Extract the full alesska-win64.zip release archive."
         );
         false
     });

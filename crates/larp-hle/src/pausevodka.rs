@@ -82,7 +82,7 @@ fn ready() -> Option<&'static Runtime> {
 
 fn turn_off(what: &str) {
     if READY.swap(false, Ordering::AcqRel) {
-        tracing::warn!("pause VODKA Menu: {what} faulted; the row opens the Store until the game restarts");
+        tracing::warn!("pause Alesska Menu: {what} faulted; the row opens the Store until the game restarts");
     }
 }
 
@@ -394,7 +394,7 @@ static TEXT_VTABLE: Shared<[*const (); 6]> = Shared([
     text_other as *const (),
 ]);
 
-static ENTRY: Shared<TextEntry> = Shared(TextEntry { vtable: TEXT_VTABLE.0.as_ptr(), text: c"VODKA Menu".as_ptr() });
+static ENTRY: Shared<TextEntry> = Shared(TextEntry { vtable: TEXT_VTABLE.0.as_ptr(), text: c"Alesska Menu".as_ptr() });
 
 fn text_entry(hash: u32) -> Option<usize> {
     (hash == LABEL).then_some(&ENTRY.0 as *const TextEntry as usize)
@@ -525,7 +525,7 @@ pub unsafe fn install(base: usize, t: &PauseVodka) -> Result<(), InstallError> {
         placed.push((at, f.entry.to_vec()));
     }
     READY.store(true, Ordering::Release);
-    tracing::info!("pause VODKA Menu: the Store row opens the settings menu");
+    tracing::info!("pause Alesska Menu: the Store row opens the settings menu");
     Ok(())
 }
 
@@ -690,7 +690,7 @@ mod tests {
         let get: extern "C" fn(*const TextEntry, i32, usize) -> bool =
             unsafe { std::mem::transmute(*(*(entry as *const TextEntry)).vtable.add(1)) };
         assert!(get(entry as *const TextEntry, 0, record.as_mut_ptr() as usize));
-        assert_eq!(unsafe { CStr::from_ptr(record[3] as *const c_char) }, c"VODKA Menu");
+        assert_eq!(unsafe { CStr::from_ptr(record[3] as *const c_char) }, c"Alesska Menu");
         assert!(text_entry(LABEL + 1).is_none());
         assert!(text_entry(SETTINGS).is_none());
     }

@@ -789,10 +789,19 @@ fn component_dir(root: &Path, id: Option<&str>) -> Result<PathBuf> {
 }
 
 #[tauri::command]
-pub(crate) fn open_runtime_folder(larp_exe: PathBuf, id: Option<String>) -> crate::Reply<()> {
+pub(crate) fn open_runtime_folder(
+    state: tauri::State<'_, crate::Launcher>,
+    larp_exe: PathBuf,
+    id: Option<String>,
+) -> crate::Reply<()> {
     crate::reply((|| {
-        crate::platform::validate_runtime(&larp_exe)?;
-        let root = crate::process::runtime_dir(&larp_exe)?;
+        let root = if larp_exe.as_os_str().is_empty() {
+            std::fs::create_dir_all(&state.base)?;
+            state.base.clone()
+        } else {
+            crate::platform::validate_runtime(&larp_exe)?;
+            crate::process::runtime_dir(&larp_exe)?
+        };
         ensure!(root.is_absolute(), "Select an absolute installation path");
         crate::platform::open(component_dir(&root, id.as_deref())?.as_os_str())
     })())
@@ -901,7 +910,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>, batch: &InstallBa
         // connecting and each stalled read; `deadline` bounds the whole transfer.
         .connect_timeout(Duration::from_secs(if automatic { 5 } else { 15 }))
         .read_timeout(Duration::from_secs(if automatic { 45 } else { 900 }))
-        .user_agent("VODKA Launcher/0.7.8")
+        .user_agent(concat!("Alesska-Launcher/", env!("CARGO_PKG_VERSION")))
         .build()?;
     if let Some(id) = id {
         let package = lookup(id)?;

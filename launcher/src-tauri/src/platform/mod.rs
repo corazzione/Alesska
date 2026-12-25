@@ -62,13 +62,13 @@ pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
     let root = c.paths.larp_exe.parent().map(Path::to_owned);
     let facts = Capabilities {
         update_mode: "automatic",
-        archive: "vodka-win64.zip",
+        archive: "alesska-win64.zip",
         profile: true,
         agility: true,
         shortcut: true,
         required_checks: vec!["cpu", "gamefiles", "shaders", "shader-folder"],
         actions: vec!["play", "shaders", "profile", "update", "benchmark"],
-        runtime_dir: root.clone(),
+        runtime_dir: root.clone().or_else(|| Some(base.to_owned())),
         core: c.paths.larp_exe.clone(),
         shader_dir: root.and_then(|r| crate::pcsetup::resolve_shader_replace_dir(c, &r)),
         data_dir: c.paths.data_dir.clone(),

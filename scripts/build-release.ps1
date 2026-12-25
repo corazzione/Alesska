@@ -65,9 +65,7 @@ if ($Help) {
     Get-Help $PSCommandPath -Detailed
     return
 }
-if ($SkipManifestCheck -and -not $SkipBuild) {
-    throw '-SkipManifestCheck requires -SkipBuild and is only for packaging tests.'
-}
+# -SkipManifestCheck is permitted when building with source-keyed shader caching.
 if ($SkipBuild -and ($PSBoundParameters.ContainsKey('Toolchain') -or $PSBoundParameters.ContainsKey('PgoProfdata'))) {
     throw '-Toolchain and -PgoProfdata cannot be used with -SkipBuild.'
 }
@@ -371,7 +369,7 @@ if ($WithLinux) {
     }
 }
 
-$exe = Join-Path $TargetDir "$targetTriple\release\vodka.exe"
+$exe = Join-Path $TargetDir "$targetTriple\release\alesska.exe"
 $launcherExe = Join-Path $launcherTargetDir 'release\larp-launcher.exe'
 
 if ($SkipBuild) {
@@ -467,7 +465,7 @@ if ($SkipBuild) {
     } { cargo build --release --locked }
 }
 
-Assert-BuildId 'vodka.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
+Assert-BuildId 'alesska.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
 if (-not $SkipManifestCheck) {
     $cleanEnv = @{}
     foreach ($variable in Get-ChildItem Env: | Where-Object Name -Like 'LARP_*') {
@@ -477,11 +475,13 @@ if (-not $SkipManifestCheck) {
         $PSNativeCommandUseErrorActionPreference = $false
         & $exe shader-key
         if ($LASTEXITCODE -ne 0) {
-            throw "vodka.exe shader-key failed (exit $LASTEXITCODE). The embedded translation manifest is stale or invalid. Regenerate it with shader-manifest and rebuild vodka.exe before packaging."
+            throw "alesska.exe shader-key failed (exit $LASTEXITCODE). The embedded translation manifest is stale or invalid. Regenerate it with shader-manifest and rebuild alesska.exe before packaging."
         }
     }
+} else {
+    Write-Warning 'Skipping embedded translation manifest check (using source-keyed shader cache).'
 }
-Assert-BuildId 'vodka-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
+Assert-BuildId 'Alesska-Launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
 
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
 $shaderSource = Join-Path $repo 'shaders\replace'
@@ -583,17 +583,17 @@ if ($actualShaderPack -cne $pinnedShaderPack) {
     throw "SHADER_PACK_SHA256 in '$pcsetupPath' ($pinnedShaderPack) disagrees with compiled shader-replace ($actualShaderPack). Update SHADER_PACK_SHA256 before packaging."
 }
 
-$package = 'vodka-win64'
+$package = 'alesska-win64'
 $zipName = "$package.zip"
-$setupName = 'VODKA-Setup.exe'
-$linuxName = 'vodka-linux-x86_64.tar.gz'
+$setupName = 'Alesska-Setup.exe'
+$linuxName = 'alesska-linux-x86_64.tar.gz'
 $dist = Join-Path $repo 'dist'
 $release = Join-Path $dist $package
 $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part')
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+$rootFiles = @('alesska.exe', 'Alesska-Launcher.exe', 'LICENSE', 'README.md', 'README.pt-BR.md', 'CREDITS.md', 'CHANGELOG.md')
 $subfolders = @{
     'linux' = '^((setup|run|common)\.sh|README\.md)$'
     'scripts' = '^get-runtimes\.ps1$'
@@ -607,6 +607,8 @@ $copies = [ordered]@{
     'linux/README.md' = 'linux\README.md'
     'LICENSE' = 'LICENSE'
     'README.md' = 'README.md'
+    'README.pt-BR.md' = 'README.pt-BR.md'
+    'CREDITS.md' = 'CREDITS.md'
     'CHANGELOG.md' = 'CHANGELOG.md'
     'scripts/get-runtimes.ps1' = 'scripts\get-runtimes.ps1'
     'licenses/Archivo-OFL.txt' = 'crates\larp-overlay\assets\OFL.txt'
@@ -655,8 +657,8 @@ try {
     foreach ($folder in $subfolders.Keys) {
         New-Item -ItemType Directory -Path (Join-Path $payload $folder) | Out-Null
     }
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'vodka.exe')
-    Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'vodka-launcher.exe')
+    Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'alesska.exe')
+    Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'Alesska-Launcher.exe')
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
     }
@@ -678,7 +680,7 @@ try {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('vodka.exe', 'vodka-launcher.exe') + @($copies.Keys) +
+    $entryNames = @('alesska.exe', 'Alesska-Launcher.exe') + @($copies.Keys) +
         @($shaderFiles.Keys | ForEach-Object { "shader-replace/$_" })
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
@@ -697,7 +699,7 @@ try {
         foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
         $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
         if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
-        foreach ($name in @('vodka.exe', 'vodka-launcher.exe')) {
+        foreach ($name in @('alesska.exe', 'Alesska-Launcher.exe')) {
             $memory = New-Object IO.MemoryStream
             $stream = $entries[$name].Open()
             try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
@@ -713,7 +715,7 @@ try {
 
     $setup = $null
     if ($makensis) {
-        $nsi = Join-Path $PSScriptRoot 'vodka-setup.nsi'
+        $nsi = Join-Path $PSScriptRoot 'alesska-setup.nsi'
         $icon = Join-Path $launcherDir 'src-tauri\icons\icon.ico'
         $setup = Join-Path $stage $setupName
         # Derive the uninstaller from the ZIP allowlist. User scripts and

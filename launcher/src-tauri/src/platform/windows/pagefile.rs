@@ -20,7 +20,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 pub(crate) const MEMORY_KEY: PCWSTR = w!(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
 const PAGING_FILES: PCWSTR = w!("PagingFiles");
 const EXISTING_PAGE_FILES: PCWSTR = w!("ExistingPageFiles");
-pub(crate) const BACKUP_KEY: PCWSTR = w!(r"SOFTWARE\VODKA\PcSetup");
+pub(crate) const BACKUP_KEY: PCWSTR = w!(r"SOFTWARE\Alesska\PcSetup");
 const PAGEFILE_BACKUP: PCWSTR = w!("Pagefile");
 
 struct Key(HKEY);

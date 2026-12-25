@@ -56,10 +56,10 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
                 rel.display()
             );
         }
-        if rel == Path::new("vodka-launcher.exe") {
+        if rel == Path::new("Alesska-Launcher.exe") || rel == Path::new("vodka-launcher.exe") {
             launcher_bytes = Some(bytes);
         } else {
-            if rel == Path::new("vodka.exe") {
+            if rel == Path::new("alesska.exe") || rel == Path::new("vodka.exe") {
                 installed_vodka_exe = true;
             }
             entries.push((rel, bytes));
@@ -75,22 +75,23 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
     );
     ensure!(
         !installed_vodka_exe || launcher_bytes.is_some(),
-        "Downloaded VODKA release is missing vodka-launcher.exe"
+        "Downloaded Alesska release is missing Alesska-Launcher.exe"
     );
 
-    // Replace vodka.exe first so if an external game process holds a lock we abort cleanly
+    // Replace the core executable first so if an external game process holds a lock we abort cleanly
     // before touching shader-replace/ or the launcher executable.
-    let core = if installed_vodka_exe {
-        "vodka.exe"
-    } else {
-        "larp.exe"
-    };
-    entries.sort_by_key(|(rel, _)| rel != Path::new(core));
+    entries.sort_by_key(|(rel, _)| {
+        if installed_vodka_exe {
+            rel != Path::new("alesska.exe") && rel != Path::new("vodka.exe")
+        } else {
+            rel != Path::new("larp.exe")
+        }
+    });
 
     if let Some(tag) = rollback {
         ensure!(
             installed_vodka_exe && !paths.contains("larp.exe"),
-            "This release predates paired VODKA builds"
+            "This release predates paired Alesska builds"
         );
         let launcher = launcher_bytes
             .as_deref()
@@ -297,7 +298,7 @@ impl<'a> Journal<'a> {
             let path = append_suffix(dest, ".old");
             ensure!(
                 metadata(&path)?.is_none(),
-                "A launcher backup already exists at {}. Close all VODKA windows, wait for the old launcher to exit, then reopen VODKA and retry.",
+                "A launcher backup already exists at {}. Close all Alesska windows, wait for the old launcher to exit, then reopen Alesska and retry.",
                 path.display()
             );
             path
@@ -416,9 +417,10 @@ pub(super) fn rollback_root(base: &Path, current: &Path, selected: &Path) -> Res
         selected.to_owned()
     };
     ensure!(
-        core.file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case("vodka.exe")),
-        "Select the VODKA executable (vodka.exe)"
+        core.file_name().is_some_and(|n| {
+            n.eq_ignore_ascii_case("alesska.exe") || n.eq_ignore_ascii_case("vodka.exe")
+        }),
+        "Select the Alesska executable (alesska.exe)"
     );
     crate::config::validate_path("larpExe", &core)?;
     let file = base.join("launcher-config.json");
@@ -428,7 +430,7 @@ pub(super) fn rollback_root(base: &Path, current: &Path, selected: &Path) -> Res
         // to first-run paths, potentially selecting the wrong game saves.
         ensure!(
             !bytes.starts_with(b"\xef\xbb\xbf"),
-            "Older launchers cannot read this configuration. Change and save a launcher setting, reopen VODKA, then retry the rollback."
+            "Older launchers cannot read this configuration. Change and save a launcher setting, reopen Alesska, then retry the rollback."
         );
         let cfg: Config = serde_json::from_slice(&bytes)
             .with_context(|| format!("Reading {}", file.display()))?;
@@ -439,15 +441,20 @@ pub(super) fn rollback_root(base: &Path, current: &Path, selected: &Path) -> Res
     // With no saved path only the adjacent runner is implied. In particular,
     // losing a previously verified external selection must cancel the install.
     let expected = if saved.as_os_str().is_empty() {
-        current.with_file_name("vodka.exe")
+        let preferred = current.with_file_name("alesska.exe");
+        if preferred.is_file() {
+            preferred
+        } else {
+            current.with_file_name("vodka.exe")
+        }
     } else {
         saved
     };
     ensure!(
         expected.is_absolute() && expected.canonicalize().ok() == Some(core.canonicalize()?),
-        "The VODKA path changed. Reopen the launcher before rolling back."
+        "The Alesska path changed. Reopen the launcher before rolling back."
     );
-    Ok(core.parent().context("Missing VODKA directory")?.to_owned())
+    Ok(core.parent().context("Missing Alesska directory")?.to_owned())
 }
 
 pub(super) fn apply(
@@ -548,7 +555,7 @@ mod tests {
         .unwrap();
         fs::write(&file, &before).unwrap();
         let err = rollback_root(base, &current, &chosen).unwrap_err();
-        assert!(err.to_string().contains("reopen VODKA"));
+        assert!(err.to_string().contains("reopen Alesska"));
         assert_eq!(fs::read(&file).unwrap(), before);
         let before = &before[3..];
         fs::write(&file, before).unwrap();
@@ -819,7 +826,7 @@ mod tests {
             assert_eq!(old.exists(), blocked);
             if blocked {
                 assert_eq!(fs::read(&old).unwrap(), b"previous");
-                assert!(error.unwrap_err().to_string().contains("reopen VODKA"));
+                assert!(error.unwrap_err().to_string().contains("reopen Alesska"));
             }
             for name in original {
                 assert_eq!(fs::read(root.join(name)).unwrap(), name.as_bytes());

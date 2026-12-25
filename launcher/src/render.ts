@@ -169,7 +169,10 @@ function frameGenerationOptions(): SegmentedOption[] {
 
 function larpRootDir(): string {
   const facts = state.boot?.platform
-  if (facts && (facts.core === state.config.paths.larpExe || !facts.pickers.some(([key]) => key === 'larpExe'))) {
+  if (!state.config.paths.larpExe) {
+    return facts?.runtimeDir ?? ''
+  }
+  if (facts && (facts.core === state.config.paths.larpExe || (facts.pickers && !facts.pickers.some(([key]) => key === 'larpExe')))) {
     return facts.runtimeDir ?? ''
   }
   return state.config.paths.larpExe.replace(/[\\/][^\\/]+$/, '')

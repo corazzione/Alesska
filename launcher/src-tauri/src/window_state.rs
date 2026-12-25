@@ -259,6 +259,7 @@ fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
 fn preset_caption(preset: &str) -> Option<u32> {
     // shell.css uses --bg for --frame. Store palette.ts colors in COLORREF order (0x00BBGGRR).
     Some(match preset {
+        "alesska" => 0x0013_070a,
         "ember" => 0x000a_0b0c,
         "obsidian" => 0x000c_0c0c,
         "paper" => 0x00f3_f6f7,

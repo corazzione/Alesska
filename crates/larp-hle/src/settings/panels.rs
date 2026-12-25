@@ -49,7 +49,7 @@ pub(super) const EXTRA: &[Setting] = &[
     Setting {
         key: "menu_quit",
         page: Page::Picture,
-        label: "Quit button in the VODKA menu",
+        label: "Quit button in the Alesska menu",
         about: "Shows a Quit button at the top of the F10 menu. It asks before it closes the game. On a controller, press RB past the last tab, or LB before the first, to reach it.",
         target: Target::PanelScale,
         choices: &[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }],

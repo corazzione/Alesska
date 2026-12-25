@@ -202,7 +202,7 @@ fn is_bundled_shader_dir(larp_exe: PathBuf, path: PathBuf) -> bool {
 #[tauri::command]
 async fn check_bundled_shaders(larp_exe: PathBuf) -> Reply<()> {
     async_runtime::spawn_blocking(move || {
-        let root = larp_exe.parent().context("Check the VODKA core in Settings → Launcher → Folders.");
+        let root = larp_exe.parent().context("Check the Alesska core in Settings → Launcher → Folders.");
         reply(root.and_then(pcsetup::shaders::ensure_bundled_shaders))
     })
     .await
@@ -236,7 +236,7 @@ fn freeze_for_update<T>(state: &Launcher, update: impl FnOnce() -> Result<T>) ->
     let (_operation, mut frozen) =
         begin_operation(state, "Another installation or update is already in progress")
             .map_err(anyhow::Error::msg)?;
-    ensure!(!state.runner.busy(), "Stop VODKA before installing an update");
+    ensure!(!state.runner.busy(), "Stop Alesska before installing an update");
     // A PC probe may be waiting on the NVIDIA driver. Never freeze editing
     // behind it. New probes must pass the settings gate after taking this lock.
     let checks = state.pc_checks.try_lock()
@@ -537,13 +537,26 @@ struct RuntimeStatus {
     mismatch: Option<pcsetup::CoreMismatch>,
 }
 
+fn resolve_runtime_root(state: &Launcher, larp_exe: &Path) -> Result<PathBuf> {
+    if larp_exe.as_os_str().is_empty() {
+        std::fs::create_dir_all(&state.base)?;
+        return Ok(state.base.clone());
+    }
+    platform::validate_runtime(larp_exe)?;
+    process::runtime_dir(larp_exe)
+}
+
 #[tauri::command]
-async fn runtime_status(larp_exe: PathBuf) -> Reply<RuntimeStatus> {
+async fn runtime_status(state: State<'_, Launcher>, larp_exe: PathBuf) -> Reply<RuntimeStatus> {
+    let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        let root = platform::validate_runtime(&larp_exe).and_then(|_| process::runtime_dir(&larp_exe)).ok();
+        let root = resolve_runtime_root(&state, &larp_exe).ok();
+        let mismatch = (!larp_exe.as_os_str().is_empty())
+            .then(|| pcsetup::core_mismatch(&larp_exe))
+            .flatten();
         RuntimeStatus {
             packages: runtimes::list(root.as_deref()),
-            mismatch: pcsetup::core_mismatch(&larp_exe),
+            mismatch,
         }
     })
     .await
@@ -567,10 +580,10 @@ fn runtime_operation(
     };
     if state.runner.busy() {
         return Err(instance::InstallBusy(
-            "Stop the current VODKA operation before installing runtimes".into(),
+            "Stop the current Alesska operation before installing runtimes".into(),
         ).into());
     }
-    let root = process::runtime_dir(exe)?;
+    let root = resolve_runtime_root(state, exe)?;
     let _installation = instance::lock_install(&root)?;
     if automatic {
         drop(settings_write(&state.settings_io).map_err(instance::InstallBusy)?);
@@ -615,6 +628,22 @@ fn runtime_failure(error: anyhow::Error, automatic: bool) -> RuntimeFailure {
     } else {
         RuntimeFailure::Message(format!("{error:#}"))
     }
+}
+
+#[test]
+fn resolve_runtime_root_falls_back_to_base_when_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let state = Launcher::new(base.clone());
+    assert_eq!(resolve_runtime_root(&state, Path::new("")).unwrap(), base);
+    assert!(base.is_dir());
+
+    let core_dir = dir.path().join("core");
+    std::fs::create_dir_all(&core_dir).unwrap();
+    let core = core_dir.join("vodka.exe");
+    std::fs::write(&core, b"MZ").unwrap();
+    assert_eq!(resolve_runtime_root(&state, &core).unwrap(), core_dir);
+    assert!(resolve_runtime_root(&state, Path::new("relative.exe")).is_err());
 }
 
 #[test]
@@ -697,7 +726,6 @@ async fn install_runtimes(
         // Keep the guard until runtime_operation has released the installation lock.
         let (lease, _auto_guard) = claim_runtime_batch(&state, automatic, batch)?;
         runtime_operation(&state, &larp_exe, automatic, |root| {
-            platform::validate_runtime(&larp_exe)?;
             runtimes::install(&app, root, id.as_deref(), &lease)
         }).map_err(|error| runtime_failure(error, automatic))
     })
@@ -716,7 +744,6 @@ async fn import_runtime(
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(runtime_operation(&state, &larp_exe, false, |root| {
-            platform::validate_runtime(&larp_exe)?;
             runtimes::import(&app, root, &id, &files)
         }))
     })
@@ -761,11 +788,10 @@ async fn install_update(
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("sdk-license", "https://learn.microsoft.com/legal/windows-sdk/license"),
-    ("releases", "https://git.gtahub.st/skuza/vodka/releases"),
+    ("releases", "https://git.gtahub.pk/Corazzione/Alesska/releases"),
     ("report-issue", diagnostics::ISSUE_URL),
-    ("website", "https://vodka.build/"),
-    ("fluxer", "https://fluxer.gg/KWtkSeP9"),
-    ("kofi", "https://ko-fi.com/skuza"),
+    ("website", "https://git.gtahub.pk/Corazzione/Alesska"),
+    ("kofi", "https://ko-fi.com/corazoniv"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     ("virage", "https://github.com/VIrage-bench/VIrage"),
@@ -1139,7 +1165,7 @@ fn main() {
             save_import::commands::open_saves_folder,
         ])
         .run(tauri::generate_context!())
-        .expect("VODKA Launcher failed to start");
+        .expect("Alesska Launcher failed to start");
 }
 
 // Preserve existing installations without selecting a developer-specific drive
@@ -1162,7 +1188,9 @@ fn release_only_reuses_an_existing_legacy_configuration() {
 }
 
 fn portable_directory(dir: &Path) -> bool {
-    dir.join("launcher-config.json").is_file() || dir.join("vodka-portable.txt").is_file()
+    dir.join("launcher-config.json").is_file()
+        || dir.join("alesska-portable.txt").is_file()
+        || dir.join("vodka-portable.txt").is_file()
 }
 
 #[test]
@@ -1170,7 +1198,7 @@ fn portable_mode_accepts_a_marker_or_an_existing_configuration() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     assert!(!portable_directory(dir));
-    let marker = dir.join("vodka-portable.txt");
+    let marker = dir.join("alesska-portable.txt");
     fs::write(&marker, b"").unwrap();
     assert!(portable_directory(dir));
     assert!(!dir.join("launcher-config.json").exists());

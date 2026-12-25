@@ -44,7 +44,7 @@ function runtimeDot(status: string): string {
 function renderRuntimeRow(pkg: Package): string {
   const id = esc(pkg.id)
   const status = state.runtimeProgress?.id === pkg.id ? 'Downloading' : pkg.status
-  const unavailable = !state.config.paths.larpExe || state.runtimeLoading
+  const unavailable = !larpRootDir() || state.runtimeLoading
   return `
     <article class="runtime-row">
       <div class="runtime-info">
@@ -97,11 +97,16 @@ function renderRuntimes(): string {
       ${recommended.map(renderRuntimeRow).join('')}
     </section>` : ''}
     ${optional.length ? `<section aria-labelledby="optional-heading">
-      <div class="card-head"><h2 class="card-title" id="optional-heading">${tx('Optional')}</h2></div>
+      <div class="card-head">
+        <h2 class="card-title" id="optional-heading">${tx('Optional')}</h2>
+        ${optional.some(pkg => pkg.status !== 'Verified' && !pkg.id.startsWith('dlss-nr')) && ready
+          ? `<button type="button" class="btn sm" data-runtime="optional">${icons.download}${tx('Install all optional')}</button>`
+          : ''}
+      </div>
       ${optional.map(renderRuntimeRow).join('')}
     </section>` : ''}
     ${!state.packages.length ? `<div class="empty-state">${state.runtimeLoading ? tx('Verifying local runtime SHA-256 digests…')
-      : root ? tx('No components found. Recheck all to try again.') : tx('Check the VODKA core in Settings → Launcher → Folders first.')}</div>` : ''}
+      : root ? tx('No components found. Recheck all to try again.') : tx('Check the Alesska core in Settings → Launcher → Folders first.')}</div>` : ''}
     ${root ? `<div class="runtimes-dir">
       <bdi dir="ltr" class="runtimes-dir-text" title="${esc(root)}">${esc(root)}</bdi>
       <button type="button" class="btn sm icon-only ghost" data-action="copy-runtime-dir" title="${tx('Copy runtime folder path')}" aria-label="${tx('Copy runtime folder path')}">${icons.copy}</button>
@@ -242,7 +247,7 @@ export function finishRuntimeInstall(): void {
 async function installRuntimeIds(ids: string[], trigger?: import('../runtime-auto').RuntimeTrigger, batch?: number): Promise<void> {
   const larpExe = state.config.paths.larpExe
   if (state.runtimeBusy || state.setupBusy || state.updateInstalling || state.process?.active ||
-      (state.starting && !trigger) || !larpExe || !ids.length) return
+      (state.starting && !trigger) || !larpRootDir() || !ids.length) return
   if (!trigger) {
     if (state.runtimeAuto?.active) return
     state.runtimeAuto?.retry(ids)
@@ -283,9 +288,14 @@ async function installRuntimeIds(ids: string[], trigger?: import('../runtime-aut
 }
 
 async function runRuntimeAction(act: string, id?: string): Promise<void> {
-  if (state.runtimeBusy || state.runtimeAuto?.active || state.setupBusy || state.updateInstalling || isBusyProcess() || !state.config.paths.larpExe) return
+  if (state.runtimeBusy || state.runtimeAuto?.active || state.setupBusy || state.updateInstalling || isBusyProcess() || !larpRootDir()) return
   if (act !== 'import') {
-    await installRuntimeIds(act === 'all' ? selectedRuntimes().pending.map(pkg => pkg.id) : [act])
+    const ids = act === 'all'
+      ? selectedRuntimes().pending.map(pkg => pkg.id)
+      : act === 'optional'
+        ? selectedRuntimes().optional.filter(pkg => pkg.status !== 'Verified' && !pkg.id.startsWith('dlss-nr')).map(pkg => pkg.id)
+        : [act]
+    await installRuntimeIds(ids)
     return
   }
   const larpExe = state.config.paths.larpExe
@@ -425,7 +435,7 @@ async function applySetupFix(id: string): Promise<boolean> {
         state.setupResults[id] = t('The shader folder setting was not changed. {0}', state.notice?.text ?? '')
         return false
       }
-      state.setupResults[id] = t('VODKA now uses its bundled shaders. The old folder was kept.')
+      state.setupResults[id] = t('Alesska now uses its bundled shaders. The old folder was kept.')
     } else if (id === 'gpu') {
       await invoke<void>('open_link', { name: 'larpcity-releases' })
     } else if (id === 'driver') {
@@ -610,7 +620,7 @@ function renderSetup(): string {
       </div>
       <aside class="side-card">
         <h2>${tx('Need help?')}</h2>
-        <p>${tx('Copy diagnostics and paste them in the VODKA community. Personal paths are removed.')}</p>
+        <p>${tx('Copy diagnostics and paste them in the Alesska community. Personal paths are removed.')}</p>
         <button type="button" class="btn" data-action="copy-diagnostics">${icons.copy}<span>${tx('Copy diagnostics')}</span></button>
         <button type="button" class="btn ghost" data-action="open-logs">${icons.folder}<span>${tx('Open Logs Folder')}</span></button>
       </aside></div>

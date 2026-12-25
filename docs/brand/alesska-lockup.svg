@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 112" role="img" aria-labelledby="title desc">
+  <title id="title">Alesska — game runtime</title>
+  <desc id="desc">Alesska wordmark and geometric A on a transparent background for dark surfaces.</desc>
+  <defs><linearGradient id="tile" x1="8" y1="5" x2="98" y2="105" gradientUnits="userSpaceOnUse"><stop stop-color="#9B72FF"/><stop offset=".55" stop-color="#7653EE"/><stop offset="1" stop-color="#5144C8"/></linearGradient></defs>
+  <rect x="2" y="4" width="104" height="104" rx="28" fill="url(#tile)"/>
+  <path fill="#F8F7FF" d="m21 82 23.2-50Q55.5 7 66.8 32L90 82H74.5L55.5 43.9 36.5 82H21Z"/>
+  <path fill="#F8F7FF" d="M34 57h43l5.2 11.2H28.8L34 57Z"/>
+  <path d="m79 34 11-11m-8.5 0H90v8.5" fill="none" stroke="#67E8F9" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.3"/>
+  <text x="128" y="58" fill="#F5F3FF" font-family="Inter, Segoe UI, sans-serif" font-size="40" font-weight="700" letter-spacing="1.3">Alesska</text>
+  <text x="130" y="84" fill="#B7B0C8" font-family="Inter, Segoe UI, sans-serif" font-size="11" font-weight="600" letter-spacing="4.1">GAME RUNTIME</text>
+</svg>

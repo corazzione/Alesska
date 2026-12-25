@@ -34,7 +34,7 @@ pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 // Pin one digest over the sorted release manifest (name, NUL, binary SHA-256), including
 // the guarded variant. Regenerate with bundled_shader_fingerprint when shipping changed
 // replacements. Launcher-only builds never read Cargo's DXC outputs.
-const SHADER_PACK_SHA256: &str = "deb938a8200e6a427f759059dfe86c88d961a10a40a33e8f929628a6359a7a94";
+const SHADER_PACK_SHA256: &str = "37516857093dafe83fb843cc95eeec178809dd5f9690b35a5e1d84590db8e5f6";
 
 fn shader_fingerprint(dir: &Path, names: &[&str]) -> Result<String> {
     shader_fingerprint_with(dir, names, |_| None)
@@ -144,7 +144,11 @@ pub(crate) fn core_mismatch(selected: &Path) -> Option<CoreMismatch> {
         return None;
     }
     let launcher = std::env::current_exe().ok()?;
-    compare_cores(selected, &launcher.with_file_name("vodka.exe"), env!("VODKA_BUILD_ID"))
+    let sibling = {
+        let preferred = launcher.with_file_name("alesska.exe");
+        if preferred.is_file() { preferred } else { launcher.with_file_name("vodka.exe") }
+    };
+    compare_cores(selected, &sibling, env!("VODKA_BUILD_ID"))
 }
 
 fn compare_cores(selected: &Path, sibling: &Path, launcher_build: &'static str) -> Option<CoreMismatch> {
@@ -201,7 +205,7 @@ impl SelectedRuntime {
             Self::Paired => format!("build {}", env!("VODKA_BUILD_ID")),
             Self::Unpaired(None) => "a runtime without a readable build ID".to_owned(),
             Self::Unpaired(Some(id)) => match KNOWN_OLD_RUNTIMES.iter().find(|(known, _)| known == id) {
-                Some((_, version)) => format!("VODKA {version} (build {id})"),
+                Some((_, version)) => format!("Alesska {version} (build {id})"),
                 None => format!("build {id}"),
             },
         }
@@ -227,8 +231,8 @@ impl SidecarRepair {
         match self {
             Self::Nothing | Self::Restored(_) => None,
             Self::OtherRuntime(runtime) => Some(format!(
-                ". Missing declarations were not restored because the selected vodka.exe is {} and this launcher is build {}. \
-                 Select vodka.exe and shader-replace from the same release as this launcher.",
+                ". Missing declarations were not restored because the selected alesska.exe is {} and this launcher is build {}. \
+                 Select alesska.exe and shader-replace from the same release as this launcher.",
                 runtime.describe(),
                 env!("VODKA_BUILD_ID"),
             )),
@@ -353,14 +357,14 @@ fn shader_pack_issue(
             let (status, detail) = match runtime {
                 SelectedRuntime::Paired => return None,
                 SelectedRuntime::Unpaired(Some(_)) => (Status::Bad, format!(
-                    "{pack} The selected vodka.exe is {}. Mixing tile formats across releases causes horizontal \
-                     shadow striping and broken lighting. Select vodka.exe and shader-replace from the same release.",
+                    "{pack} The selected alesska.exe is {}. Mixing tile formats across releases causes horizontal \
+                     shadow striping and broken lighting. Select alesska.exe and shader-replace from the same release.",
                     runtime.describe()
                 )),
                 SelectedRuntime::Unpaired(None) => (Status::Warn, format!(
-                    "{pack} The selected vodka.exe has no matching release stamp (custom/dev build). \
+                    "{pack} The selected alesska.exe has no matching release stamp (custom/dev build). \
                      A core based on v0.8.1 or older causes horizontal shadow striping with this pack. \
-                     If shadows or lighting look wrong, restore the official vodka.exe from this release."
+                     If shadows or lighting look wrong, restore the official alesska.exe from this release."
                 )),
             };
             return Some(Check::new("shaders", "Shader replacements", status, detail));
@@ -1026,7 +1030,7 @@ mod shared_tests {
         let skipped = repair(&dir, &expected, old.clone());
         assert_eq!(skipped, SidecarRepair::OtherRuntime(old));
         let note = skipped.note().unwrap();
-        assert!(note.contains("VODKA v0.6.0") && note.contains(OLD_RUNTIME), "{note}");
+        assert!(note.contains("Alesska v0.6.0") && note.contains(OLD_RUNTIME), "{note}");
         assert_eq!(listing(&dir), before);
 
         // Even a launcher paired with its runtime never writes into it.
@@ -1162,7 +1166,7 @@ mod shared_tests {
         assert_eq!(SelectedRuntime::of(None, launcher), SelectedRuntime::Unpaired(None));
         let old = SelectedRuntime::of(Some(OLD_RUNTIME.to_owned()), launcher);
         assert_eq!(old, SelectedRuntime::Unpaired(Some(OLD_RUNTIME.to_owned())));
-        assert_eq!(old.describe(), format!("VODKA v0.6.0 (build {OLD_RUNTIME})"));
+        assert_eq!(old.describe(), format!("Alesska v0.6.0 (build {OLD_RUNTIME})"));
         let other = SelectedRuntime::of(Some("0123456789ab-20260101000000".to_owned()), launcher);
         assert_eq!(other.describe(), "build 0123456789ab-20260101000000");
     }
@@ -1267,7 +1271,7 @@ mod shared_tests {
             let issue = check(Some(runtime)).unwrap();
             assert_eq!(issue.status, Status::Warn);
             assert!(issue.fix.is_none());
-            for term in [launcher, "custom/dev", "v0.8.1 or older", "horizontal shadow striping", "official vodka.exe"] {
+            for term in [launcher, "custom/dev", "v0.8.1 or older", "horizontal shadow striping", "official alesska.exe"] {
                 assert!(issue.detail.contains(term), "{}", issue.detail);
             }
         }

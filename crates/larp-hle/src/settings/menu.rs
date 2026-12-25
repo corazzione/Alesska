@@ -246,7 +246,7 @@ fn apply(s: &mut State, action: Action, now: Instant) -> bool {
             #[cfg(test)]
             QUITS.with(|q| q.set(q.get() + 1));
             #[cfg(not(test))]
-            crate::modules::lifecycle::end_title("Quit in the VODKA menu", Box::new(|| {}));
+            crate::modules::lifecycle::end_title("Quit in the Alesska menu", Box::new(|| {}));
         }
         Action::Close(sources) => {
             change::flush(s);

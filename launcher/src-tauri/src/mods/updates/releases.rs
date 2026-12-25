@@ -6,7 +6,7 @@ use std::{io::Read, time::Duration};
 
 const MAX_METADATA_BYTES: u64 = 2 * 1024 * 1024;
 const INVALID: &str =
-    "Use owner/repo or an HTTPS repository URL on github.com, git.vodka.build or codeberg.org.";
+    "Use owner/repo or an HTTPS repository URL on github.com, git.gtahub.pk, git.vodka.build or codeberg.org.";
 const MALFORMED: &str = "Invalid release metadata.";
 const UNREACHABLE: &str = "Cannot reach the repository host.";
 const TIMEOUT: &str = "Connection timed out.";
@@ -61,9 +61,9 @@ fn repository(input: &str) -> Result<Repository> {
                     "application/vnd.github+json",
                 )
             }
-            "git.vodka.build" | "codeberg.org" => {
+            "git.gtahub.pk" | "git.vodka.build" | "codeberg.org" => {
                 ensure!(owner.bytes().any(|c| c.is_ascii_alphanumeric()), INVALID);
-                let api = if host == "git.vodka.build" {
+                let api = if host == "git.gtahub.pk" { "https://git.gtahub.pk/api/v1/repos" } else if host == "git.vodka.build" {
                     "https://git.vodka.build/api/v1/repos"
                 } else {
                     "https://codeberg.org/api/v1/repos"
@@ -126,7 +126,7 @@ pub(super) fn latest_tag(repo: &str) -> Result<String> {
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(15))
-        .user_agent(concat!("VODKA-Launcher/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Alesska-Launcher/", env!("CARGO_PKG_VERSION")))
         .build()
         .and_then(|client| client.get(repo.endpoint).header(ACCEPT, repo.accept).send())
         .map_err(|e| anyhow::anyhow!(if e.is_timeout() { TIMEOUT } else { UNREACHABLE }))?;

@@ -1,9 +1,9 @@
-; VODKA per-user Windows installer (NSIS 3.x / MUI2)
+; Alesska per-user Windows installer (NSIS 3.x / MUI2)
 ; Built by scripts\build-release.ps1 with:
-;   /DVERSION=x.y.z /DPAYLOAD=<staged-vodka-win64-dir> /DICON=<icon.ico> /DOUTFILE=<VODKA-Setup.exe>
+;   /DVERSION=x.y.z /DPAYLOAD=<staged-alesska-win64-dir> /DICON=<icon.ico> /DOUTFILE=<Alesska-Setup.exe>
 ;
-; Installs into %LOCALAPPDATA%\VODKA (no admin / UAC required) so VODKA's
-; built-in self-updater can update vodka-launcher.exe and vodka.exe in place.
+; Installs into %LOCALAPPDATA%\Alesska (no admin / UAC required) so Alesska's
+; built-in self-updater can update Alesska-Launcher.exe and alesska.exe in place.
 
 Unicode True
 
@@ -22,9 +22,9 @@ Unicode True
   !error "OUTFILE must be defined (/DOUTFILE=path)"
 !endif
 
-!define APP_NAME "VODKA"
-!define PUBLISHER "skuza-oss"
-!define WEBSITE "https://vodka.build/"
+!define APP_NAME "Alesska"
+!define PUBLISHER "Corazzione"
+!define WEBSITE "https://git.gtahub.pk/Corazzione/Alesska"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 !define APP_KEY "Software\${APP_NAME}"
 
@@ -42,12 +42,14 @@ ShowUnInstDetails show
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
 !define MUI_WELCOMEPAGE_TITLE "Install ${APP_NAME} ${VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "This wizard installs ${APP_NAME} and its launcher into your user folder (no administrator rights needed).$\r$\n$\r$\nAfter installation, launch ${APP_NAME} from your Desktop or Start Menu shortcut to set up your files and start playing."
-!define MUI_FINISHPAGE_RUN "$INSTDIR\vodka-launcher.exe"
+!define MUI_WELCOMEPAGE_TEXT "This wizard installs ${APP_NAME} and its launcher into your user folder (no administrator rights needed).$\r$\n$\r$\nOn the next screen you can choose whether to add Desktop and Start Menu shortcuts. After installation, ${APP_NAME} guides you through picking your game folder and downloading required runtimes automatically."
+!define MUI_COMPONENTSPAGE_TEXT_TOP "Choose the components you want to install. Desktop and Start Menu shortcuts are recommended for easy access."
+!define MUI_FINISHPAGE_RUN "$INSTDIR\Alesska-Launcher.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Launch ${APP_NAME}"
 !define MUI_FINISHPAGE_NOAUTOCLOSE
 
 !insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -57,8 +59,10 @@ ShowUnInstDetails show
 !insertmacro MUI_UNPAGE_FINISH
 
 !insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "PortugueseBR"
 
-Section "Install" SecInstall
+Section "Alesska (required)" SecInstall
+  SectionIn RO
   SetOutPath "$INSTDIR"
 
   ; Copy only the release payload; never delete user-downloaded runtimes
@@ -71,9 +75,7 @@ Section "Install" SecInstall
   ; Write uninstaller and HKCU Add/Remove Programs metadata
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
-  ; Size of the files this installer ships, in KB. Measuring $INSTDIR instead
-  ; would walk every runtime, mod and cache the user keeps there, which takes
-  ; minutes on an upgrade and delays the shortcuts and registry entries below.
+  ; Size of the files this installer ships, in KB.
   SectionGetSize ${SecInstall} $0
 
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
@@ -81,29 +83,42 @@ Section "Install" SecInstall
   WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "${PUBLISHER}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "${WEBSITE}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "HelpLink" "${WEBSITE}"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\vodka-launcher.exe,0"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\Alesska-Launcher.exe,0"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" $0
-
-  ; Start Menu and Desktop shortcuts (WorkingDirectory = $INSTDIR)
-  CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\vodka-launcher.exe" "" "$INSTDIR\vodka-launcher.exe" 0
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe"
-  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\vodka-launcher.exe" "" "$INSTDIR\vodka-launcher.exe" 0
 SectionEnd
+
+Section "Desktop Shortcut" SecDesktop
+  SetOutPath "$INSTDIR"
+  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\Alesska-Launcher.exe" "" "$INSTDIR\Alesska-Launcher.exe" 0
+SectionEnd
+
+Section "Start Menu Shortcut" SecStartMenu
+  SetOutPath "$INSTDIR"
+  CreateDirectory "$SMPROGRAMS\${APP_NAME}"
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\Alesska-Launcher.exe" "" "$INSTDIR\Alesska-Launcher.exe" 0
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe"
+SectionEnd
+
+!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecInstall} "Core Alesska runtime, launcher, shaders, and documentation."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Adds an Alesska shortcut icon on your Desktop."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecStartMenu} "Adds Alesska and Uninstall shortcuts to your Start Menu."
+!insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
   ; Remove shortcuts
   Delete "$DESKTOP\${APP_NAME}.lnk"
+  Delete "$DESKTOP\${APP_NAME} (quick play).lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
 
-  ; Remove only files/folders installed by VODKA (preserve user files if any)
+  ; Remove only files/folders installed by Alesska (preserve user files if any)
   !include "${UNINSTALL_FILES}"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR\shader-replace"

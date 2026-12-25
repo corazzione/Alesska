@@ -188,7 +188,7 @@ pub(super) fn verify(root: &Path, text: &str) -> Result<String> {
         );
         previous = name;
         let role = match name {
-            "vodka.exe" | "vodka-launcher.exe" => "executable",
+            "alesska.exe" | "Alesska-Launcher.exe" | "vodka.exe" | "vodka-launcher.exe" => "executable",
             _ if name.starts_with("shader-replace/") => "sidecar",
             _ => "file",
         };
@@ -217,12 +217,9 @@ pub(super) fn verify(root: &Path, text: &str) -> Result<String> {
             side.push_str(&line);
         }
     }
-    for required in ["vodka.exe", "vodka-launcher.exe"] {
-        ensure!(
-            files.iter().any(|f| f.path == required),
-            "missing executable"
-        );
-    }
+    let has_core = files.iter().any(|f| f.path == "alesska.exe" || f.path == "vodka.exe");
+    let has_launcher = files.iter().any(|f| f.path == "Alesska-Launcher.exe" || f.path == "vodka-launcher.exe");
+    ensure!(has_core && has_launcher, "missing executable");
     ensure!(!sides.is_empty(), "no packaged replacements");
     // Walk only the replacement subtree. Local logs, saves and caches are not package inputs.
     for entry in walkdir::WalkDir::new(root.join("shader-replace")).follow_root_links(false) {
@@ -254,7 +251,7 @@ pub(super) fn installed() -> Result<String> {
     let exe = std::env::current_exe()?;
     ensure!(
         exe.file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case("vodka.exe")),
+            .is_some_and(|n| n.eq_ignore_ascii_case("alesska.exe") || n.eq_ignore_ascii_case("vodka.exe")),
         "unexpected executable name"
     );
     let root = exe.parent().context("missing executable folder")?;

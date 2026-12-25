@@ -28,25 +28,37 @@ pub fn initial(base: &Path) -> Config {
     let cwd = env::current_dir().ok();
     let launcher = env::current_exe().ok();
     let beside = launcher.as_deref().and_then(Path::parent);
+    let mut search_dirs: Vec<&Path> = Vec::new();
+    for start in [beside, cwd.as_deref()].into_iter().flatten() {
+        for dir in start.ancestors().take(5) {
+            if !dir.as_os_str().is_empty() && !search_dirs.contains(&dir) {
+                search_dirs.push(dir);
+            }
+        }
+    }
     let game_dir = from_env("LARP_GAME_DIR")
         .or_else(|| {
-            [cwd.as_deref(), beside, beside.and_then(Path::parent)]
-                .into_iter()
-                .flatten()
+            search_dirs
+                .iter()
+                .flat_map(|dir| [dir.to_path_buf(), dir.join("game")])
                 .find(|dir| dir.join(GAME_EXE).is_file())
-                .map(Path::to_owned)
         })
         .unwrap_or_default();
-    let larp_exe = [beside, cwd.as_deref(), Some(game_dir.as_path())]
-        .into_iter()
-        .flatten()
-        .filter(|dir| !dir.as_os_str().is_empty())
+    let larp_exe = search_dirs
+        .iter()
+        .copied()
+        .chain((!game_dir.as_os_str().is_empty()).then_some(game_dir.as_path()))
         .flat_map(|dir| {
             [
+                dir.join("alesska.exe"),
+                dir.join("bin").join("alesska.exe"),
                 dir.join("vodka.exe"),
                 dir.join("bin").join("vodka.exe"),
                 dir.join("larp.exe"),
                 dir.join("bin").join("larp.exe"),
+                dir.join("target").join("release").join("alesska.exe"),
+                dir.join("target").join("release").join("vodka.exe"),
+                dir.join("target").join("release").join("larp.exe"),
             ]
         })
         .find(|file| file.is_file())

@@ -1,5 +1,5 @@
 /* ============================================================================
- * VODKA Launcher Design Tokens
+ * Alesska Launcher Design Tokens
  * ----------------------------------------------------------------------------
  * Edit any block below (or use the in-app Palette Studio) to re-skin the
  * entire desktop launcher. Every surface, border, ink, control, and status
@@ -23,6 +23,24 @@
  * ============================================================================ */
 
 :root,
+:root[data-theme="alesska"] {
+  color-scheme: dark;
+  --bg: #0a0713;
+  --bg-elevated: #151221;
+  --surface: #1b1729;
+  --surface-hover: #252036;
+  --border: #302a40;
+  --border-strong: #51456c;
+  --fg: #f5f3ff;
+  --fg-muted: #b7b0c8;
+  --fg-subtle: #817a93;
+  --accent: #a78bfa;
+  --accent-fg: #100a1e;
+  --ok: #4ade80;
+  --warn: #fbbf24;
+  --danger: #fb7185;
+}
+
 :root[data-theme="ember"] {
   color-scheme: dark;
   --bg: #0c0b0a;

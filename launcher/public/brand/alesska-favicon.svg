@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">Alesska</title>
+  <defs><linearGradient id="tile" x1="13" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse"><stop stop-color="#9B72FF"/><stop offset=".52" stop-color="#7653EE"/><stop offset="1" stop-color="#5144C8"/></linearGradient></defs>
+  <rect x="4" y="4" width="120" height="120" rx="32" fill="url(#tile)"/>
+  <path fill="#F8F7FF" d="M24 92 52 33Q64 8 76 33l28 59H86L64 48 42 92H24Z"/>
+  <path fill="#F8F7FF" d="M39 63h50l6 13H33l6-13Z"/>
+  <path d="m87.5 40.5 12.5-12.5m-9.5 0h9.5v9.5" fill="none" stroke="#67E8F9" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.8"/>
+</svg>

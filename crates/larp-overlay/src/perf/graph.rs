@@ -129,7 +129,7 @@ pub(super) fn draw(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
 
         if !samples.is_empty() && previous == plot.bottom() - 11.0 {
             let label = fit(&format!("{longest:.0}"), STYLE, AXIS - 9.0);
-            right(c, plot.x - 6.0, y(longest), &label, STYLE, t.muted);
+            right(c, plot.x - 6.0, y(longest).max(plot.y + 8.0), &label, STYLE, t.muted);
         }
     }
     if samples.len() < 2 {

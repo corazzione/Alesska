@@ -37,10 +37,10 @@ pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
     Some(std::str::from_utf8(stamp).ok()?.trim_end_matches(';').to_owned())
 }
 
-const RELEASE_HOST: &str = "git.gtahub.st";
-const RELEASE_API: &str = "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases";
-const RELEASE_PAGE: &str = "https://git.gtahub.st/skuza/vodka/releases";
-pub const ASSET_NAME: &str = "vodka-win64.zip";
+const RELEASE_HOST: &str = "git.gtahub.pk";
+const RELEASE_API: &str = "https://git.gtahub.pk/api/v1/repos/Corazzione/Alesska/releases";
+const RELEASE_PAGE: &str = "https://git.gtahub.pk/Corazzione/Alesska/releases";
+pub const ASSET_NAME: &str = "alesska-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -240,7 +240,7 @@ fn is_release_host(url: &Url) -> bool {
 fn mirror_attachment(url: &Url) -> Option<(&str, &str)> {
     let path = url
         .as_str()
-        .strip_prefix("https://lucia.st/git/skuza/vodka/")?;
+        .strip_prefix("https://lucia.st/git/Corazzione/Alesska/")?;
     let (tag, rest) = path.split_once('/')?;
     let (id, name) = rest.split_once('/')?;
     if let Some((base, pre)) = tag.split_once('-') {
@@ -286,7 +286,7 @@ fn http_client(timeout: Duration) -> Result<Client> {
         }))
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
-        .user_agent(format!("VODKA-Launcher/{CURRENT_VERSION}"))
+        .user_agent(format!("Alesska-Launcher/{CURRENT_VERSION}"))
         .build()
         .context("Creating HTTP client for updater")
 }
@@ -455,7 +455,7 @@ fn download_verified_zip(
             emit_progress(
                 app,
                 "downloading",
-                format!("Downloading VODKA v{}…", info.latest_version),
+                format!("Downloading Alesska v{}…", info.latest_version),
                 downloaded,
                 total,
             );
@@ -540,8 +540,8 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let second = iter.next();
     match (first, second) {
         (
-            "vodka.exe" | "larp.exe" | "vodka-launcher.exe" | "LICENSE" | "README.md"
-            | "CHANGELOG.md",
+            "alesska.exe" | "Alesska-Launcher.exe" | "vodka.exe" | "larp.exe" | "vodka-launcher.exe"
+            | "LICENSE" | "README.md" | "README.pt-BR.md" | "CREDITS.md" | "CHANGELOG.md",
             None,
         ) => Some(clean),
         ("linux", Some(file))
@@ -717,7 +717,7 @@ impl CloseGate {
 
     fn begin_install(&self) -> Result<std::sync::MutexGuard<'_, bool>> {
         let closing = self.0.try_lock().map_err(|_| anyhow!("Another update is in progress"))?;
-        ensure!(!*closing, "VODKA is closing");
+        ensure!(!*closing, "Alesska is closing");
         Ok(closing)
     }
 }
@@ -754,16 +754,18 @@ impl UpdateTarget<'_> {
             } else {
                 ensure!(
                     self.selected.file_name().is_some_and(|name| {
-                        name.eq_ignore_ascii_case("vodka.exe") || name.eq_ignore_ascii_case("larp.exe")
+                        name.eq_ignore_ascii_case("alesska.exe")
+                            || name.eq_ignore_ascii_case("vodka.exe")
+                            || name.eq_ignore_ascii_case("larp.exe")
                     }),
-                    "Select the VODKA executable (vodka.exe)"
+                    "Select the Alesska executable (alesska.exe)"
                 );
                 crate::config::validate_path("larpExe", self.selected)?;
                 self.selected
             };
             exe.parent()
                 .filter(|dir| dir.is_absolute() && dir.is_dir())
-                .context("Could not determine VODKA install directory")?
+                .context("Could not determine Alesska install directory")?
                 .to_owned()
         };
         Ok(dir.canonicalize()?)
@@ -779,7 +781,7 @@ impl UpdateTarget<'_> {
         // A junction may now resolve to a different, equally valid install.
         ensure!(
             self.root()? == original_root,
-            "Could not determine VODKA install directory"
+            "Could not determine Alesska install directory"
         );
         // A different user's portable launcher can share either directory.
         // Hold both locks through replacement, restart and any rollback.
@@ -801,7 +803,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         None => check()?,
     };
     if version.is_none() && !info.update_available {
-        bail!("VODKA v{} is already up to date", info.current_version);
+        bail!("Alesska v{} is already up to date", info.current_version);
     }
 
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
@@ -824,7 +826,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
     emit_progress(
         app,
         "installing",
-        format!("Installing VODKA v{}…", info.latest_version),
+        format!("Installing Alesska v{}…", info.latest_version),
         0,
         None,
     );
@@ -834,7 +836,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         emit_progress(
             app,
             "restarting",
-            format!("Installed v{} - restarting VODKA...", info.latest_version),
+            format!("Installed v{} - restarting Alesska...", info.latest_version),
             0,
             None,
         );
@@ -853,7 +855,7 @@ mod tests {
         for origin in [
             "https://git.vodka.build", "https://download.vodka.build",
             "https://github.com", "https://api.github.com", "https://objects.githubusercontent.com",
-            "https://git.gtahub.st:8443", "https://user@git.gtahub.st", "http://git.gtahub.st",
+            "https://git.gtahub.pk:8443", "https://user@git.gtahub.pk", "http://git.gtahub.pk",
         ] {
             assert!(!allowed_update_url(origin));
             assert!(!allowed_redirect(&[url(RELEASE_API)], &url(origin)));
@@ -1260,11 +1262,11 @@ mod tests {
     #[test]
     fn parses_sha256sums_lines() {
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
-        let text = format!("# release sums\n{hash}  vodka-win64.zip\n");
+        let text = format!("# release sums\n{hash}  {ASSET_NAME}\n");
         assert_eq!(parse_checksum(&text, ASSET_NAME).as_deref(), Some(hash));
-        let star = format!("{} *dist/vodka-win64.zip\n", hash.to_uppercase());
+        let star = format!("{} *dist/{ASSET_NAME}\n", hash.to_uppercase());
         assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
-        assert_eq!(parse_checksum("badhash  vodka-win64.zip", ASSET_NAME), None);
+        assert_eq!(parse_checksum(&format!("badhash  {ASSET_NAME}"), ASSET_NAME), None);
     }
 
     #[test]
@@ -1586,10 +1588,10 @@ mod tests {
             ("v0.7.6", "14986", CHECKSUMS_NAME),
         ] {
             let original = url(&format!(
-                "https://git.gtahub.st/skuza/vodka/releases/download/{tag}/{name}"
+                "https://git.gtahub.pk/Corazzione/Alesska/releases/download/{tag}/{name}"
             ));
             let attachment = url(&format!(
-                "https://lucia.st/git/skuza/vodka/{tag}/{id}/{name}"
+                "https://lucia.st/git/Corazzione/Alesska/{tag}/{id}/{name}"
             ));
             assert!(allowed_update_url(original.as_str()));
             assert!(!allowed_update_url(attachment.as_str()));
@@ -1602,14 +1604,14 @@ mod tests {
     fn mirror_prerelease_redirects_require_exact_packager_tags() {
         for tag in ["v1.2.3-beta.2", "v1.2.3-rc.10"] {
             let original = url(&format!("{}/download/{tag}/{ASSET_NAME}", RELEASE_PAGE));
-            let next = url(&format!("https://lucia.st/git/skuza/vodka/{tag}/1/{ASSET_NAME}"));
+            let next = url(&format!("https://lucia.st/git/Corazzione/Alesska/{tag}/1/{ASSET_NAME}"));
             assert!(allowed_redirect(&[original], &next));
         }
         for tag in [
             "1.2.3-beta.1", "v1.2.3-alpha.1", "v1.2.3-beta", "v1.2.3-rc.",
             "v1.2.3-rc.1.2", "v1.2.3-beta.1+meta", "v1.2.3-rc.-1",
         ] {
-            let next = url(&format!("https://lucia.st/git/skuza/vodka/{tag}/1/{ASSET_NAME}"));
+            let next = url(&format!("https://lucia.st/git/Corazzione/Alesska/{tag}/1/{ASSET_NAME}"));
             assert!(!allowed_response_url(&next), "{tag}");
         }
     }
@@ -1617,27 +1619,27 @@ mod tests {
     #[test]
     fn mirror_redirect_cannot_switch_host_release_or_file() {
         let previous = [url(
-            "https://git.gtahub.st/skuza/vodka/releases/download/v0.7.7/SHA256SUMS.txt",
+            "https://git.gtahub.pk/Corazzione/Alesska/releases/download/v0.7.7/SHA256SUMS.txt",
         )];
         for target in [
-            "http://lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
-            "https://lucia.st.evil.example/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
-            "https://lucia.st@evil.example/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
-            "https://user:pass@lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
-            "https://lucia.st:8443/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
+            "http://lucia.st/git/Corazzione/Alesska/v0.7.7/16108/SHA256SUMS.txt",
+            "https://lucia.st.evil.example/git/Corazzione/Alesska/v0.7.7/16108/SHA256SUMS.txt",
+            "https://lucia.st@evil.example/git/Corazzione/Alesska/v0.7.7/16108/SHA256SUMS.txt",
+            "https://user:pass@lucia.st/git/Corazzione/Alesska/v0.7.7/16108/SHA256SUMS.txt",
+            "https://lucia.st:8443/git/Corazzione/Alesska/v0.7.7/16108/SHA256SUMS.txt",
             "https://lucia.st/git/other/vodka/v0.7.7/16108/SHA256SUMS.txt",
-            "https://lucia.st/git/skuza/vodka/v0.7.7/bad/SHA256SUMS.txt",
-            "https://lucia.st/git/skuza/vodka/v0.7.7//SHA256SUMS.txt",
-            "https://lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt/extra",
-            "https://lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt?other",
+            "https://lucia.st/git/Corazzione/Alesska/v0.7.7/bad/SHA256SUMS.txt",
+            "https://lucia.st/git/Corazzione/Alesska/v0.7.7//SHA256SUMS.txt",
+            "https://lucia.st/git/Corazzione/Alesska/v0.7.7/16108/SHA256SUMS.txt/extra",
+            "https://lucia.st/git/Corazzione/Alesska/v0.7.7/16108/SHA256SUMS.txt?other",
         ] {
             let next = url(target);
             assert!(!allowed_redirect(&previous, &next), "{target}");
             assert!(!allowed_response_url(&next), "{target}");
         }
         for target in [
-            "https://lucia.st/git/skuza/vodka/v0.7.6/14986/SHA256SUMS.txt",
-            "https://lucia.st/git/skuza/vodka/v0.7.7/16105/vodka-win64.zip",
+            "https://lucia.st/git/Corazzione/Alesska/v0.7.6/14986/SHA256SUMS.txt",
+            "https://lucia.st/git/Corazzione/Alesska/v0.7.7/16105/vodka-win64.zip",
             "https://github.com/skuza-oss/vodka/releases/download/v0.7.7/SHA256SUMS.txt",
         ] {
             assert!(!allowed_redirect(&previous, &url(target)), "{target}");
@@ -1646,15 +1648,15 @@ mod tests {
 
     #[test]
     fn mirror_attachment_is_terminal_and_cannot_serve_metadata_or_github() {
-        let attachment = url("https://lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt");
+        let attachment = url("https://lucia.st/git/Corazzione/Alesska/v0.7.7/16108/SHA256SUMS.txt");
         for original in [
-            "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases/latest",
+            "https://git.gtahub.pk/api/v1/repos/Corazzione/Alesska/releases/latest",
             "https://github.com/skuza-oss/vodka/releases/download/v0.7.7/SHA256SUMS.txt",
         ] {
             assert!(!allowed_redirect(&[url(original)], &attachment));
         }
         let mirror =
-            url("https://git.gtahub.st/skuza/vodka/releases/download/v0.7.7/SHA256SUMS.txt");
+            url("https://git.gtahub.pk/Corazzione/Alesska/releases/download/v0.7.7/SHA256SUMS.txt");
         assert!(!allowed_redirect(&[mirror.clone(), attachment], &mirror));
     }
 
@@ -1663,7 +1665,7 @@ mod tests {
     #[ignore]
     fn mirror_release_is_usable() {
         let info = check().expect("mirror answers");
-        assert_eq!(info.source, "git.gtahub.st");
+        assert_eq!(info.source, "git.gtahub.pk");
         assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
         assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
         println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);

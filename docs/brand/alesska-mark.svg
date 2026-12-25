@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title desc">
+  <title id="title">Alesska monogram</title>
+  <desc id="desc">A geometric A with a violet gradient and a small cyan launch arrow.</desc>
+  <defs>
+    <linearGradient id="a" x1="24" y1="18" x2="101" y2="95" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#C4B5FD"/>
+      <stop offset=".52" stop-color="#8B5CF6"/>
+      <stop offset="1" stop-color="#67E8F9"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#a)" d="M24 92 52 33Q64 8 76 33l28 59H86L64 48 42 92H24Z"/>
+  <path fill="url(#a)" d="M39 63h50l6 13H33l6-13Z"/>
+  <path d="m97.5 37 12.5-12.5m-9.5 0h9.5V34" fill="none" stroke="#67E8F9" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.8"/>
+</svg>

@@ -10,7 +10,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 // No launcher, network, file writes or wall-clock timers are used.
 const names = ['eligible', 'candidates', 'automaticRuntimeIds', 'createRuntimeAuto', 'selectedRuntimes', 'settingValue',
   'isNvidiaGpu', 'vendor', 'installRuntimeIds', 'finishRuntimeInstall', 'refreshRuntimes', 'runRuntimeAction',
-  'launchProcess', 'isBusyProcess', 'requiredSetupFailure', 'saveConfig', 'isLaunchModified']
+  'launchProcess', 'isBusyProcess', 'requiredSetupFailure', 'saveConfig', 'isLaunchModified', 'larpRootDir']
 const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(functions.length, names.length)
 const script = new Script(launcherScript(functions.map(node => node.getText().replace(/^export /, '')).join('\n')))

@@ -1,1 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="588 545 360 363" role="img" aria-label="VODKA"><g class="mark" fill="#ff7412"><mask id="h5cut" maskUnits="userSpaceOnUse" x="588" y="545" width="360" height="363"><rect x="588" y="545" width="360" height="363" fill="white"/><path fill="black" class="ink" d="M622 644Q615 621 636 621H690Q708 621 715 640L766 780L825 655Q852 585 916 612Q929 619 922 632Q858 618 835 671Q882 637 907 666Q868 655 814 716Q865 681 893 696Q853 696 798 766Q830 734 875 732L818 841Q807 861 790 861H749Q721 861 708 831Z"/></mask><path mask="url(#h5cut)" d="M588 630Q588 545 673 545H863Q948 545 948 630V823Q948 908 863 908H673Q588 908 588 823Z"/></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title desc">
+  <title id="title">Alesska app icon</title>
+  <desc id="desc">A white geometric A on a violet rounded square, with a small cyan launch arrow.</desc>
+  <defs>
+    <linearGradient id="tile" x1="13" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#9B72FF"/>
+      <stop offset=".52" stop-color="#7653EE"/>
+      <stop offset="1" stop-color="#5144C8"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0" cy="0" r="1" gradientTransform="matrix(91 0 0 68 28 25)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#D6C7FF" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#D6C7FF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="32" fill="url(#tile)"/>
+  <rect x="4" y="4" width="120" height="120" rx="32" fill="url(#glow)"/>
+  <path fill="#F8F7FF" d="M24 92 52 33Q64 8 76 33l28 59H86L64 48 42 92H24Z"/>
+  <path fill="#F8F7FF" d="M39 63h50l6 13H33l6-13Z"/>
+  <path d="m87.5 40.5 12.5-12.5m-9.5 0h9.5v9.5" fill="none" stroke="#67E8F9" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.8"/>
+</svg>

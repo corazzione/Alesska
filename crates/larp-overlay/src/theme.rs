@@ -98,6 +98,30 @@ impl Theme {
         }
     }
 
+    pub const ALESSKA: Self = Self {
+        bg: Rgb::hex(0x0a0713),
+        panel: Rgb::hex(0x151221),
+        surface: Rgb::hex(0x1b1729),
+        hover: Rgb::hex(0x252036),
+        line: Rgb::hex(0x302a40),
+        line_strong: Rgb::hex(0x51456c),
+        fg: Rgb::hex(0xf5f3ff),
+        muted: Rgb::hex(0xb7b0c8),
+        subtle: Rgb::hex(0x817a93),
+        accent: Rgb::hex(0xa78bfa),
+        on_accent: Rgb::hex(0x100a1e),
+        ok: Rgb::hex(0x4ade80),
+        warn: Rgb::hex(0xfbbf24),
+        on_warn: Rgb::hex(0x1a1200),
+        danger: Rgb::hex(0xfb7185),
+        glow: Rgb::hex(0x67e8f9),
+        sky_top: Rgb::hex(0x261452),
+        sky_mid: Rgb::hex(0x6741d9),
+        sky_low: Rgb::hex(0x67e8f9),
+        night: Rgb::hex(0x100a1e),
+        day: Rgb::hex(0xf5f3ff),
+    };
+
     pub const EMBER: Self = Self {
         bg: Rgb::hex(0x2a0f45),
         panel: Rgb::hex(0x34154f),
@@ -317,7 +341,7 @@ impl Theme {
     /// The launcher sends `ember;accent=#ffb64d;...`. A named preset resets
     /// the palette. Apply overrides before choosing text for the coloured fills.
     pub fn parse(spec: &str) -> Self {
-        Self::parse_from(spec, Self::EMBER)
+        Self::parse_from(spec, Self::ALESSKA)
     }
 
     /// Mouse prompts have a fixed white shell and black outline. Start with
@@ -344,6 +368,7 @@ impl Theme {
             let key = key.trim().to_ascii_lowercase();
             if key == "preset" {
                 theme = match value.to_ascii_lowercase().as_str() {
+                    "alesska" => Self::ALESSKA,
                     "ember" => Self::EMBER,
                     "obsidian" => Self::OBSIDIAN,
                     "paper" => Self::PAPER,
@@ -392,8 +417,8 @@ impl Theme {
 mod tests {
     use super::*;
 
-    const PRESETS: [&str; 9] = [
-        "ember", "obsidian", "paper", "vice", "ocean", "leonida", "zinc", "chalk", "ink",
+    const PRESETS: [&str; 10] = [
+        "alesska", "ember", "obsidian", "paper", "vice", "ocean", "leonida", "zinc", "chalk", "ink",
     ];
 
     #[test]
@@ -473,7 +498,7 @@ mod tests {
         ] {
             assert_eq!(Theme::prompt_accent(spec), Rgb::hex(0xff3ea5), "{spec}");
         }
-        assert_eq!(Theme::parse(""), Theme::EMBER);
+        assert_eq!(Theme::parse(""), Theme::ALESSKA);
     }
 
     #[test]
@@ -518,7 +543,7 @@ mod tests {
 
     #[test]
     fn ignores_unknown_and_malformed_values() {
-        assert_eq!(Theme::parse("unknown"), Theme::EMBER);
+        assert_eq!(Theme::parse("unknown"), Theme::ALESSKA);
         let spec = "ink;;junk;fg=#abc;bg=1€23;warn=+00123;foo=#123456;preset=missing;ok=#000000ff";
         assert_eq!(Theme::parse(spec), Theme::INK);
     }

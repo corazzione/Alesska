@@ -244,7 +244,7 @@ pub struct Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            preset: "ember".into(),
+            preset: "alesska".into(),
             colors: Default::default(),
         }
     }
@@ -745,7 +745,7 @@ fn resolution_supported(value: &str) -> bool {
 fn theme_preset_supported(value: &str) -> bool {
     matches!(
         value,
-        "ember" | "obsidian" | "paper" | "vice" | "ocean" | "leonida" | "zinc" | "chalk"
+        "alesska" | "ember" | "obsidian" | "paper" | "vice" | "ocean" | "leonida" | "zinc" | "chalk"
     )
 }
 
@@ -869,7 +869,7 @@ pub fn writable_dir(path: &Path) -> Result<PathBuf> {
     ensure!(resolved.is_dir(), "{} is a file", parent.display());
     ensure!(
         !is_in_source_tree(&resolved),
-        "Choose a folder outside the VODKA source tree"
+        "Choose a folder outside the Alesska source tree"
     );
     Ok(path)
 }
@@ -893,15 +893,16 @@ pub fn validate_runner_target(path: &Path) -> Result<()> {
 
 fn check_runner_names(path: &Path, resolved: Option<&Path>) -> Result<()> {
     const LAUNCHER: &str =
-        "That is the launcher itself. Check the VODKA core in Settings → Launcher → Folders.";
+        "That is the launcher itself. Check the Alesska core in Settings → Launcher → Folders.";
     for candidate in std::iter::once(path).chain(resolved) {
         if let Some(name) = candidate.file_name() {
             ensure!(
                 !name.eq_ignore_ascii_case(GAME_EXE),
-                "Check the VODKA core in Settings → Launcher → Folders."
+                "Check the Alesska core in Settings → Launcher → Folders."
             );
             ensure!(
                 !name.eq_ignore_ascii_case("vodka-launcher.exe")
+                    && !name.eq_ignore_ascii_case("alesska-launcher.exe")
                     && !name.eq_ignore_ascii_case("larp-launcher.exe"),
                 LAUNCHER
             );
@@ -929,7 +930,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Check the VODKA core in Settings → Launcher → Folders."
+                "Check the Alesska core in Settings → Launcher → Folders."
             );
             validate_runner_target(path)?;
         }
@@ -988,19 +989,23 @@ fn migrate_core_for_build(paths: &mut Paths, beside: Option<&Path>, build: &str)
     if is_legacy_name
         && let Some(parent) = paths.larp_exe.parent()
     {
-        let sibling = parent.join("vodka.exe");
-        if replacement(&sibling) {
-            paths.larp_exe = sibling;
-            return true;
+        for candidate in ["alesska.exe", "vodka.exe"] {
+            let sibling = parent.join(candidate);
+            if replacement(&sibling) {
+                paths.larp_exe = sibling;
+                return true;
+            }
         }
     }
     if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
         && let Some(dir) = beside
     {
-        let beside_vodka = dir.join("vodka.exe");
-        if replacement(&beside_vodka) {
-            paths.larp_exe = beside_vodka;
-            return true;
+        for candidate in ["alesska.exe", "vodka.exe"] {
+            let beside_core = dir.join(candidate);
+            if replacement(&beside_core) {
+                paths.larp_exe = beside_core;
+                return true;
+            }
         }
     }
     false
@@ -1324,7 +1329,7 @@ mod tests {
         assert_eq!(loaded.launch.mip_bias, None);
         assert_eq!(loaded.launch.card_budget, None);
         assert_eq!(loaded.launch.dstorage_cache_gb, None);
-        assert_eq!(loaded.theme.preset, "ember");
+        assert_eq!(loaded.theme.preset, "alesska");
         assert_eq!(loaded.theme.colors.len(), 1);
         assert_eq!(loaded.theme.colors["bg"], "#123abc");
         assert!(loaded.launch.rain_fix);

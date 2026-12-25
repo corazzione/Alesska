@@ -98,20 +98,31 @@ export async function renderReport(
   ctx.fillStyle = theme.accent
   ctx.fillRect(0, 0, WIDTH, 4)
 
-  // Header: VODKA's mark and name, then the title.
+  // Header: Alesska's mark and name, then the title.
   const mark = 56
-  // The same mark as the launcher title bar: a rounded square with the V cut out.
+  // The same geometric A + cyan arrow mark as the launcher title bar and F9 overlay.
   ctx.save()
   ctx.translate(MARGIN, 36)
-  ctx.scale(mark / 363, mark / 363)
-  ctx.translate(-588, -545)
-  const square = new Path2D('M588 630Q588 545 673 545H863Q948 545 948 630V823Q948 908 863 908H673Q588 908 588 823Z')
-  square.addPath(new Path2D('M622 644Q615 621 636 621H690Q708 621 715 640L766 780L825 655Q852 585 916 612Q929 619 922 632Q858 618 835 671Q882 637 907 666Q868 655 814 716Q865 681 893 696Q853 696 798 766Q830 734 875 732L818 841Q807 861 790 861H749Q721 861 708 831Z'))
-  ctx.fillStyle = theme.accent
-  ctx.fill(square, 'evenodd')
+  ctx.scale(mark / 128, mark / 128)
+  const tile = ctx.createLinearGradient(13, 8, 116, 120)
+  tile.addColorStop(0, '#9B72FF')
+  tile.addColorStop(0.52, '#7653EE')
+  tile.addColorStop(1, '#5144C8')
+  ctx.fillStyle = tile
+  ctx.beginPath()
+  ctx.roundRect(4, 4, 120, 120, 32)
+  ctx.fill()
+  ctx.fillStyle = '#F8F7FF'
+  ctx.fill(new Path2D('M24 92 52 33Q64 8 76 33l28 59H86L64 48 42 92H24Z'))
+  ctx.fill(new Path2D('M39 63h50l6 13H33l6-13Z'))
+  ctx.strokeStyle = '#67E8F9'
+  ctx.lineCap = 'round'
+  ctx.lineJoin = 'round'
+  ctx.lineWidth = 4.2
+  ctx.stroke(new Path2D('m87.5 40.5 12.5-12.5m-9.5 0h9.5v9.5'))
   ctx.restore()
   const headX = MARGIN + mark + 14
-  text('VODKA', headX, 66, `700 30px ${theme.display}`, theme.fg)
+  text('Alesska', headX, 66, `700 30px ${theme.display}`, theme.fg)
   text(`${locale.title} · ${locale.track}`, headX, 96, `600 20px ${theme.display}`, theme.muted)
 
   // Run cards on the left.
@@ -133,7 +144,7 @@ export async function renderReport(
     text(`${locale.number(fps)} FPS`, x, y + 74, `700 32px ${theme.display}`, color)
     text(`P95  ${locale.number(p95)} ms`, x + 260, y + 72, `600 18px ${theme.sans}`, theme.fg)
     text(`P99  ${locale.number(p99)} ms`, x + 450, y + 72, `600 18px ${theme.sans}`, theme.fg)
-    const meta = [`VODKA ${run.vodka}`, `VIrage ${run.virage}`, ...(run.adapter ? [run.adapter] : [])]
+    const meta = [`Alesska ${run.vodka}`, `VIrage ${run.virage}`, ...(run.adapter ? [run.adapter] : [])]
     // Shrink the type until the settings and versions fit the card: nothing is cut.
     let size = 16
     let settings: string[] = []

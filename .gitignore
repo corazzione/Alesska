@@ -22,8 +22,15 @@ node_modules/
 # Local runtime downloads and game-derived data.
 /D3D12/
 /dlss/
+/dlss-int8/
+/dlss-nr-compat/
 /fsr/
+/mfg/
 /streamline/
+/xess/
+/mods/
+/plugins/
+/profiles/
 /sdl3-license.txt
 /.cache/
 /cache/
@@ -40,8 +47,24 @@ node_modules/
 *.vkt.*.partial
 /replay-output/
 
+# Local user configs, shortcuts, backups, and profiling outputs.
+launcher-config.json
+launcher-window.json
+mod-profiles.json
+bindings.ini
+settings.ini
+vise.ini
+.vise-install-manifest.json
+vise-bundle.json
+*.lnk
+*.old
+*.profraw
+*.profdata
+*.profdata.meta.json
+
 # Private instructions, outcomes and generated cache data.
-!/AGENTS.md
+/AGENTS.md
+/CLAUDE.md
 /AGENTS.local.md
 /CLAUDE.local.md
 /.agents/local/

@@ -74,7 +74,7 @@ fn empty_config_has_the_windows_wire_defaults() {
         "rainFixDefaultV090": true,
         "language": "auto",
         "rememberWindowState": true,
-        "theme": {"preset": "ember", "colors": {}},
+        "theme": {"preset": "alesska", "colors": {}},
         "paths": {
             "gameDir": "", "larpExe": "", "dataDir": "", "cacheDir": "",
             "bindings": "", "shaderReplace": "", "modsDir": ""
@@ -254,7 +254,7 @@ fn launcher_palettes_and_legacy_colors_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = Config::default();
     for preset in [
-        "ember", "obsidian", "paper", "vice", "ocean", "leonida", "zinc", "chalk",
+        "alesska", "ember", "obsidian", "paper", "vice", "ocean", "leonida", "zinc", "chalk",
     ] {
         config.theme.preset = preset.into();
         config.save(dir.path()).unwrap();
