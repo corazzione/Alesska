@@ -318,7 +318,7 @@ mod bind_prof {
         "multi_tbl",
         "own_built",
     ];
-    const BL_BUCKETS: usize = 21;
+    const BL_BUCKETS: usize = 23;
     const BL_NAMES: [&str; BL_BUCKETS] = [
         "bl_carry",        // 0  (stand: carry hit)
         "bl_fed",          // 1  (stand: fed bytes hit)
@@ -340,7 +340,9 @@ mod bind_prof {
         "bl_non_staged",   // 17 (list_entry: non-staged fallback)
         "bl_slow_made_f",  // 18 (list_entry: Slow Staged, taken.made && is_framed)
         "bl_slow_fb_f",    // 19 (list_entry: Slow Staged, !made && Found::Fallback && is_framed)
-        "bl_fbuf_own_rep", // 20 (list_entry: Fast !texture, !Uav, answer only_held, repeat hold)
+        "bl_fbuf_rep_car", // 20 (list_entry: repeat hold, Found::Carried)
+        "bl_fbuf_rep_obj", // 21 (list_entry: repeat hold, !Carried && has_uploaded)
+        "bl_fbuf_rep_oth", // 22 (list_entry: repeat hold, !Carried && !has_uploaded)
     ];
     const BL_TLS_FLUSH: u32 = 64;
     #[derive(Clone, Copy)]
@@ -15985,7 +15987,15 @@ impl State {
                         } else {
                             match taken.answer() {
                                 Some(((shadow, ..), ..)) if shadow.only_held() => {
-                                    if was_held { 20 } else { 8 }
+                                    if !was_held {
+                                        8
+                                    } else if taken.found == Found::Carried {
+                                        20
+                                    } else if shadow.has_uploaded() {
+                                        21
+                                    } else {
+                                        22
+                                    }
                                 }
                                 Some(_) => 9,
                                 None => 12,
@@ -18031,21 +18041,29 @@ fn readable_with_held(
             };
             #[cfg(not(feature = "diagnostics"))]
             {
-                let need_hold = match held_copies {
+                match held_copies {
                     Some((held_list, held_set)) => {
                         let id = list.id();
                         if *held_list != id {
                             held_set.clear();
                             *held_list = id;
                         }
-                        held_set.insert(std::sync::Arc::as_ptr(shadow) as usize)
+                        let shadow_ptr = std::sync::Arc::as_ptr(shadow) as usize;
+                        if held_set.insert(shadow_ptr) {
+                            list.hold_copy(shadow);
+                        }
+                        if let Some(object) = shadow.uploaded_object()
+                            && object.lock_open()
+                        {
+                            let obj_key = (std::sync::Arc::as_ptr(object) as usize) | 1;
+                            if held_set.insert(obj_key) {
+                                list.note_open_use(object);
+                            }
+                        }
                     }
-                    None => true,
-                };
-                if need_hold {
-                    shadow.owned_use(list, address, len, Ask::sized(who, len));
-                } else {
-                    shadow.note_owned_use(list, address, len, Ask::sized(who, len));
+                    None => {
+                        shadow.owned_use(list, address, len, Ask::sized(who, len));
+                    }
                 }
             }
             steady = match (shadow.uploaded(), declared) {

@@ -143,6 +143,11 @@ const SWEEP_FRAMES: u64 = 4;
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
 const FRAMED_MOST: usize = 1 << 15;
+/// Extra frames a previous per-frame `FrameSet` stays pinned in `Mine` so
+/// in-flight `larp-list-*` translation across a frame boundary still hits
+/// `carried(r)` instead of recreating views in `m.fallback`.
+const FRAMED_RETAIN_FRAMES: u64 = 2;
+const FRAMED_RETAIN_MAX: usize = 2;
 /// Changes of host copies kept for those that ask what was told since a
 /// count ([`met_since`], [`changes_in`]).
 const LOG: usize = super::STREAM_HISTORY;
@@ -2640,6 +2645,17 @@ fn is_other(view: &View) -> bool {
 /// `make` made now.
 fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     let key = u64::from(generation) << 32 | u64::from(i);
+    // Check `SHARED` before touching `MINE` or `placed_address`: most fallback
+    // hits are kept placed views that `with_mine` rejects anyway.
+    {
+        let shared = shard(key).read().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = shared.as_ref().and_then(|m| m.get(&key))
+            && !found.met.load(Acquire)
+        {
+            touch(&found.used, now());
+            return Got::Staged(Taken::kept(found, Found::Fallback, false));
+        }
+    }
     let framed = if generation >> KIND_SHIFT == PLACED {
         with_mine(|m| {
             m.begin();
@@ -2679,17 +2695,6 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     };
     if let Some(got) = framed {
         return got;
-    }
-    // (A placed texture, or a view that runs past the heap: kept across
-    // frames, by address.)
-    {
-        let shared = shard(key).read().unwrap_or_else(|e| e.into_inner());
-        if let Some(found) = shared.as_ref().and_then(|m| m.get(&key))
-            && !found.met.load(Acquire)
-        {
-            touch(&found.used, now());
-            return Got::Staged(Taken::kept(found, Found::Fallback, false));
-        }
     }
     let mut shared = shard(key).write().unwrap_or_else(|e| e.into_inner());
     let shared = shared.get_or_insert_with(Map::default);
@@ -2962,6 +2967,9 @@ struct Mine {
     /// The views of per-frame memory it made at a bind since it began
     /// `set`, by record words.
     fallback: Map<Arc<Framed>>,
+    /// Recently rotated sets kept alive for `FRAMED_RETAIN_FRAMES` frames
+    /// (`(framed_in, set)`), still tracked in `OPEN_SETS` for `changed()`.
+    prev_sets: VecDeque<(u64, Arc<FrameSet>)>,
     /// The views it made in `set`.
     made: usize,
     /// The graphics heap's runs (`crate::regions::graphics_heap`), as of
@@ -2993,6 +3001,7 @@ impl Mine {
             set: FrameSet::new(),
             framed_in: 0,
             fallback: Map::default(),
+            prev_sets: VecDeque::new(),
             made: 0,
             heap: Vec::new(),
             heap_told: u64::MAX,
@@ -3017,18 +3026,32 @@ impl Mine {
         }
     }
 
+    fn prune_prev_sets(&mut self, frame: u64) {
+        while self.prev_sets.front().is_some_and(|&(f, _)| f.saturating_add(FRAMED_RETAIN_FRAMES) < frame) {
+            self.prev_sets.pop_front();
+        }
+    }
+
     /// Ends the thread's set of views of per-frame memory and begins
     /// another: the old set ends when the thread lets go of it (its slots
     /// wait for the lists that may name them, [`retire`]), and a record that
     /// carries none of the new set's is made again in it.
     fn next_set(&mut self, frame: u64) {
+        self.prune_prev_sets(frame);
+        let prev_frame = self.framed_in;
         self.framed_in = frame;
         if self.made == 0 {
             return;
         }
         self.made = 0;
         self.fallback.clear();
-        self.set = FrameSet::new();
+        let old = std::mem::replace(&mut self.set, FrameSet::new());
+        if prev_frame != u64::MAX && prev_frame.saturating_add(FRAMED_RETAIN_FRAMES) >= frame {
+            while self.prev_sets.len() >= FRAMED_RETAIN_MAX {
+                self.prev_sets.pop_front();
+            }
+            self.prev_sets.push_back((prev_frame, old));
+        }
         count(N::Sets);
     }
 
@@ -3386,7 +3409,7 @@ fn sweep_mines(
                     return false;
                 };
                 let mine = m.get_mut().unwrap_or_else(|e| e.into_inner());
-                mine.made == 0 || mine.idle(frame)
+                mine.made == 0 && mine.prev_sets.is_empty() || mine.idle(frame)
             })
             .collect();
         (all.clone(), exited)
@@ -3403,6 +3426,8 @@ fn sweep_mines(
         let Ok(mut mine) = mine.try_lock() else { continue };
         if mine.idle(frame) {
             mine.next_set(frame);
+        } else if !mine.prev_sets.is_empty() {
+            mine.prune_prev_sets(frame);
         }
     }
 }
@@ -4293,6 +4318,30 @@ pub(super) mod tests {
         sweep_mines(&registry, idle, |slots| free.append(slots));
         assert_eq!(free, [5]);
         assert!(registry.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mine_retains_prev_set_for_two_frames_then_drops_on_prune() {
+        let mut mine = Mine::new();
+        mine.framed_in = 10;
+        mine.made = 1;
+        let weak10 = Arc::downgrade(&mine.set);
+        mine.next_set(11);
+        assert_eq!(mine.prev_sets.len(), 1);
+        assert!(weak10.strong_count() > 0, "frame 10 set kept at frame 11");
+        mine.made = 1;
+        let weak11 = Arc::downgrade(&mine.set);
+        mine.next_set(12);
+        assert_eq!(mine.prev_sets.len(), 2);
+        assert!(weak10.strong_count() > 0, "frame 10 set kept at frame 12");
+        assert!(weak11.strong_count() > 0, "frame 11 set kept at frame 12");
+        mine.prune_prev_sets(13);
+        assert_eq!(mine.prev_sets.len(), 1);
+        assert_eq!(weak10.strong_count(), 0, "frame 10 set dropped at frame 13");
+        assert!(weak11.strong_count() > 0, "frame 11 set kept at frame 13");
+        mine.next_set(13 + 4 * SWEEP_FRAMES);
+        assert!(mine.prev_sets.is_empty());
+        assert_eq!(weak11.strong_count(), 0, "idle drops all retained sets");
     }
 
     #[test]
