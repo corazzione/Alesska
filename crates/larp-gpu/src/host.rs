@@ -4153,6 +4153,16 @@ fn host_for(usage: HostUse) -> Result<&'static Host, &'static str> {
         if usage == HostUse::Gameplay {
             sample_shadow_ram(false);
             crate::ram::start();
+            static PREWARM: std::sync::Once = std::sync::Once::new();
+            let device = host.device.clone();
+            PREWARM.call_once(move || {
+                let _ = std::thread::Builder::new()
+                    .name("larp-prewarm-aux".into())
+                    .spawn(move || {
+                        larp_tracy::thread_name("larp-prewarm-aux");
+                        crate::allocators::prewarm(&device);
+                    });
+            });
         }
         Ok(host)
     })
