@@ -554,6 +554,9 @@ impl Front {
             } else if op == RR_EVALUATE {
                 // SAFETY: defer_rr_evaluate records each owned call once.
                 unsafe { drop(Box::from_raw(args[0] as *mut RrEvaluate)) };
+            } else if op == EXTERNAL {
+                // SAFETY: defer_external_with records each owned call once.
+                unsafe { drop(Box::from_raw(args[0] as *mut External)) };
             }
         }
         self.words.clear();
@@ -3306,6 +3309,12 @@ impl Drop for Recording {
                     } else if op == COPY_TEXTURE_SNAPSHOT {
                         // SAFETY: copy_texture_region records each owned snapshot once.
                         unsafe { drop(Box::from_raw(args[0] as *mut HairCopySnapshot)) };
+                    } else if op == RR_EVALUATE {
+                        // SAFETY: defer_rr_evaluate records each owned call once.
+                        unsafe { drop(Box::from_raw(args[0] as *mut RrEvaluate)) };
+                    } else if op == EXTERNAL {
+                        // SAFETY: defer_external_with records each owned call once.
+                        unsafe { drop(Box::from_raw(args[0] as *mut External)) };
                     }
                 }
             }
@@ -3679,6 +3688,35 @@ pub(crate) fn defer_rr_evaluate(this: This, resources: &[This], run: impl FnOnce
     let run: RrEvaluate = Box::new(run);
     front.put([RR_EVALUATE, Box::into_raw(Box::new(run)) as u64]);
     true
+}
+
+/// An external operation queued onto a thin stream by [`defer_external_with`].
+struct External(Box<dyn FnOnce(This) + Send>);
+
+/// Records an external operation (`call` with `payload`) into a thin list's
+/// stream so the list's translator thread runs it in exact command order on
+/// the host-backed list without blocking the title thread in `for_external`.
+/// Returns `Ok(())` if deferred; returns `Err(payload)` if `this` is not an
+/// active, open thin front list.
+pub(crate) fn defer_external_with<T: Send + 'static>(
+    this: This,
+    retain: &[This],
+    payload: T,
+    call: fn(This, T),
+) -> Result<(), T> {
+    if !is_front(this) {
+        return Err(payload);
+    }
+    let mut front = locked_front(this);
+    if front.closed || front.recording.is_none() {
+        return Err(payload);
+    }
+    for &resource in retain {
+        front.retain(resource);
+    }
+    let boxed = Box::new(External(Box::new(move |list| call(list, payload))));
+    front.put([EXTERNAL, Box::into_raw(boxed) as u64]);
+    Ok(())
 }
 
 /// The list a submission of `this` will name in its place ([`submitted`]):
@@ -4931,6 +4969,8 @@ const ROOT_VIEW: u64 = after(18);
 const COPY_TEXTURE_SNAPSHOT: u64 = after(22);
 /// An evaluate that waited for the submission ([`defer_rr_evaluate`]).
 const RR_EVALUATE: u64 = after(23);
+/// An external call deferred onto the translator (`defer_external_with`).
+const EXTERNAL: u64 = after(24);
 
 struct HairCopySnapshot(Box<[u8]>);
 
@@ -5470,6 +5510,9 @@ fn translate_run<'a>(
             } else if op == RR_EVALUATE {
                 // SAFETY: defer_rr_evaluate records each owned call once.
                 unsafe { drop(Box::from_raw(w[0] as *mut RrEvaluate)) };
+            } else if op == EXTERNAL {
+                // SAFETY: defer_external_with records each owned call once.
+                unsafe { drop(Box::from_raw(w[0] as *mut External)) };
             }
             continue;
         }
@@ -5706,6 +5749,11 @@ fn translate_call(list: This, op: u64, w: &[u64], recording: &Recording) -> bool
             // SAFETY: defer_rr_evaluate records each owned call once.
             let run = unsafe { Box::from_raw(w[0] as *mut RrEvaluate) };
             run(list);
+        }
+        EXTERNAL => {
+            // SAFETY: defer_external_with records each owned call once.
+            let External(call) = *unsafe { Box::from_raw(w[0] as *mut External) };
+            call(list);
         }
         BARRIER => {
             super::barrier(list, n as u32, at_or(w, 1));

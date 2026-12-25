@@ -614,6 +614,15 @@ pub(crate) struct Dispatched {
     pub depth_inverted: bool,
     pub vectors_jittered: bool,
     pub vectors_at_output: bool,
+    /// Optional camera + consumed-input snapshot captured on the title thread
+    /// before deferring an upscaler dispatch onto a thin-list worker.
+    pub pre_snapshot: Option<(Option<Camera>, crate::framewarp::ConsumedInput)>,
+}
+
+/// Captures the title thread's camera and consumed-input state before an
+/// upscaler dispatch is deferred onto a thin-list translator thread.
+pub(crate) fn snapshot_for_deferred() -> Option<(Option<Camera>, crate::framewarp::ConsumedInput)> {
+    wants_inputs().then(|| (title_camera(), consumed_input()))
 }
 
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
@@ -911,6 +920,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let nr_epoch = crate::dlss::nr::epoch();
     let serial = if nr_epoch == 0 { 0 } else { SERIAL.fetch_add(1, Relaxed) + 1 };
+    let (camera, consumed) = d.pre_snapshot.unwrap_or_else(|| (title_camera(), consumed_input()));
     let inputs = Inputs {
         copies,
         render: d.render,
@@ -923,8 +933,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: title_camera(),
-        consumed: consumed_input(),
+        camera,
+        consumed,
         serial,
         nr_epoch,
     };

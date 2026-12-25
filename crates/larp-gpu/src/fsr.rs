@@ -378,30 +378,49 @@ fn fsr_sharpening<T>(mode: crate::sharpen::Mode, strength: f32, prepare: impl Fn
     (strength, None)
 }
 
-/// `ffxDispatch` on an FSR context: the title's description recorded by the
-/// runtime into the title's host list where the dispatch stands, with the
-/// host list and host resources in place of the title's (each described as
-/// the host texture is, the runtime's views being made of it), and the
-/// layer's sharpening ([`crate::sharpen`]; the title asks none).
-pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
-    let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
-    // SAFETY: the title's description of this type.
-    let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+fn parse_defer_fsr(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether FSR dispatches defer onto the thin command list's translator thread
+/// instead of blocking the title thread in `list::for_external` (`LARP_DEFER_FSR`,
+/// default on; `0`/`off`/`false`/`no` runs inline on the title thread).
+fn defer_fsr_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_defer_fsr(std::env::var("LARP_DEFER_FSR").ok().as_deref()))
+}
+
+struct DeferredDispatch {
+    title: DispatchUpscale,
+    ctx_flags: u32,
+    runtime: Arc<Runtime>,
+    fg_snapshot: Option<(Option<crate::dlssfg::Camera>, crate::framewarp::ConsumedInput)>,
+}
+
+// SAFETY: `title` is a POD copy whose non-null COM resource pointers are
+// pinned on the thin recording via `retain`, `header.next` is cleared and
+// `command_list` is replaced with the host list before `api.dispatch`, and
+// `fg_snapshot` is plain POD captured on the title thread.
+unsafe impl Send for DeferredDispatch {}
+
+fn dispatch_on(exec_list: This, payload: DeferredDispatch) -> u32 {
+    let DeferredDispatch { title, ctx_flags, runtime, fg_snapshot } = payload;
     let mut code = ffx::ERROR;
     let mut ran = false;
-    crate::list::with_state(title_list, |list, state| {
+    crate::list::with_state(exec_list, |list, state| {
         ran = true;
         // A refused context can still receive dispatches. Resolve the list
         // first so its miss is attached to the correct deferred recording.
         // Match frame generation's device-loss guard. Keep the miss on this
         // list and skip resource transitions as well as the SDK dispatch.
         let api = ffx::api().filter(|_| !ffx::device_removed());
-        let (Some(api), Some(runtime)) = (api, ctx.runtime.as_ref()) else {
-            if let Some(runtime) = &ctx.runtime {
-                runtime.missed();
-            }
+        let Some(api) = api else {
+            runtime.missed();
             SKIPPED.fetch_add(1, Relaxed);
-            crate::dlssfg::missed_upscale(Some(title_list));
+            crate::dlssfg::missed_upscale(Some(exec_list));
             return;
         };
         let named = title.resources.map(|r| r.resource as This);
@@ -472,7 +491,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             },
         );
         let Some((result, reset)) = result else {
-            crate::dlssfg::missed_upscale(Some(title_list));
+            crate::dlssfg::missed_upscale(Some(exec_list));
             return;
         };
         // The runtime left the list in a state of its own.
@@ -480,7 +499,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // The list's run needs the context: destroyed only after it.
         list.hold(Box::new(runtime.clone()));
         if result != ffx::OK {
-            crate::dlssfg::missed_upscale(Some(title_list));
+            crate::dlssfg::missed_upscale(Some(exec_list));
             once_failed("dispatching", result);
             return;
         }
@@ -490,7 +509,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // generated at its present.
         crate::dlssfg::dispatched(
             list,
-            title_list,
+            exec_list,
             &crate::dlssfg::Dispatched {
                 depth: named[1],
                 vectors: named[2],
@@ -504,17 +523,44 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
                 vectors_jittered: ctx_flags & MV_JITTERED != 0,
                 vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+                pre_snapshot: fg_snapshot,
             },
         );
     });
     if !ran {
-        if let Some(runtime) = &ctx.runtime {
-            runtime.missed();
-        }
+        runtime.missed();
         crate::dlssfg::missed_upscale(None);
         SKIPPED.fetch_add(1, Relaxed);
     }
     code
+}
+
+/// `ffxDispatch` on an FSR context: the title's description recorded by the
+/// runtime into the title's host list where the dispatch stands, with the
+/// host list and host resources in place of the title's (each described as
+/// the host texture is, the runtime's views being made of it), and the
+/// layer's sharpening ([`crate::sharpen`]; the title asks none).
+pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
+    let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
+    // SAFETY: the title's description of this type.
+    let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    let Some(runtime) = ctx.runtime.clone() else {
+        SKIPPED.fetch_add(1, Relaxed);
+        crate::dlssfg::missed_upscale(Some(title_list));
+        return ffx::ERROR;
+    };
+    if !defer_fsr_enabled() || ffx::device_removed() || ffx::api().is_none() {
+        return dispatch_on(title_list, DeferredDispatch { title, ctx_flags, runtime, fg_snapshot: None });
+    }
+    let retain = title.resources.map(|r| r.resource as This);
+    let fg_snapshot = crate::dlssfg::snapshot_for_deferred();
+    let payload = DeferredDispatch { title, ctx_flags, runtime, fg_snapshot };
+    match crate::list::defer_external_with(title_list, &retain, payload, |back_list, payload| {
+        let _ = dispatch_on(back_list, payload);
+    }) {
+        Ok(()) => ffx::OK,
+        Err(payload) => dispatch_on(title_list, payload),
+    }
 }
 
 /// The FSR part of the upscaler's report line (diagnostics builds).
@@ -614,5 +660,18 @@ mod dispatch_tests {
         );
         assert_eq!(result, ffx::OK);
         assert!(moved.is_empty());
+    }
+
+    #[test]
+    fn defer_fsr_env_parsing() {
+        assert!(parse_defer_fsr(None));
+        assert!(parse_defer_fsr(Some("1")));
+        assert!(parse_defer_fsr(Some("on")));
+        assert!(parse_defer_fsr(Some("true")));
+        assert!(!parse_defer_fsr(Some("0")));
+        assert!(!parse_defer_fsr(Some("off")));
+        assert!(!parse_defer_fsr(Some("false")));
+        assert!(!parse_defer_fsr(Some("no")));
+        assert!(!parse_defer_fsr(Some(" OFF ")));
     }
 }
