@@ -3087,6 +3087,28 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
                 tracing::info!(
                     "RUN_PHASES_PROF (120fr): run_phases={dur_ms:.2}ms between={gap_ms:.2}ms total={tot_ms:.2}ms eff_fps={eff_fps:.1} (4way={split_4way} p11={p11_split} p78={p78_split})"
                 );
+                let mut rows: Vec<(usize, u64, usize, u32)> = Vec::with_capacity(16);
+                let mut total_cpu_us = 0u64;
+                for pid in 0..128 {
+                    let us = PHASE_PROF_US[pid].swap(0, Ordering::Relaxed);
+                    let cnt = PHASE_PROF_CNT[pid].swap(0, Ordering::Relaxed);
+                    if us > 0 {
+                        total_cpu_us += us;
+                        let rva = PHASE_PROF_RVA[pid].load(Ordering::Relaxed);
+                        rows.push((pid, us, rva, cnt));
+                    }
+                }
+                rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.1));
+                let top_str: Vec<String> = rows
+                    .iter()
+                    .take(15)
+                    .map(|&(pid, us, rva, cnt)| format!("p{pid}(+0x{rva:x})={:.2}ms/{cnt}", us as f64 / 120_000.0))
+                    .collect();
+                tracing::info!(
+                    "PHASE_TOP_PROF (120fr): total_cpu={:.1}ms top=[{}]",
+                    total_cpu_us as f64 / 120_000.0,
+                    top_str.join(" ")
+                );
                 cell.set((Some(now), 0, 0, 0));
             } else {
                 cell.set((Some(now), sum_dur, sum_gap, count));
@@ -5344,6 +5366,10 @@ static LIGHT_5120_TARGET: AtomicUsize = AtomicUsize::new(0);
 static LIGHT_63B4_TARGET: AtomicUsize = AtomicUsize::new(0);
 // Where each jumped-to split stub resumes the title after it has made the
 // call it stands in for (the patched call site + 5).
+static PHASE_PROF_US: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
+static PHASE_PROF_RVA: [AtomicUsize; 128] = [const { AtomicUsize::new(0) }; 128];
+static PHASE_PROF_CNT: [AtomicU32; 128] = [const { AtomicU32::new(0) }; 128];
+
 #[unsafe(no_mangle)]
 static LIGHT_3F_RESUME: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
@@ -7530,6 +7556,8 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     let base = LPT_BASE.load(Ordering::Relaxed);
     let mut kind = ExecKind::default();
     let mut ema_slot: Option<usize> = None;
+    let mut prof_pid: usize = 127;
+    let mut prof_rva: usize = 0;
     if task != 0 && base != 0 {
         // SAFETY: `task` is a live record in `[0x9c3be60..]`; `[task]` is the phase object.
         unsafe {
@@ -7537,7 +7565,9 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
             if phase != 0 {
                 let fn_ptr = ((phase + 0x08) as *const usize).read();
                 let pid = ((phase + 0x1C) as *const u32).read();
-                kind = classify_exec_phase(phase, fn_ptr.wrapping_sub(base), pid);
+                prof_pid = pid.min(127) as usize;
+                prof_rva = fn_ptr.wrapping_sub(base);
+                kind = classify_exec_phase(phase, prof_rva, pid);
                 ema_slot = Some(match (kind.light, kind.p11, kind.p78) {
                     (1, _, _) => EMA_LIGHT_A,
                     (_, 1, _) => EMA_P11_A,
@@ -7604,7 +7634,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     }
 
     let track_ema = ema_slot.is_some() && matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
-    let t0 = if track_ema || ((is_lighting || p11_kind != 0 || p78_kind != 0) && lighting_prof_enabled()) {
+    let t0 = if track_ema || lighting_prof_enabled() {
         light_prof_now_us()
     } else {
         0
@@ -7628,6 +7658,11 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     };
 
     let dt = if t0 != 0 { light_prof_now_us().saturating_sub(t0) } else { 0 };
+    if lighting_prof_enabled() && dt > 0 {
+        PHASE_PROF_US[prof_pid].fetch_add(dt, Ordering::Relaxed);
+        PHASE_PROF_CNT[prof_pid].fetch_add(1, Ordering::Relaxed);
+        PHASE_PROF_RVA[prof_pid].store(prof_rva, Ordering::Relaxed);
+    }
     if track_ema
         && let Some(slot) = ema_slot
     {

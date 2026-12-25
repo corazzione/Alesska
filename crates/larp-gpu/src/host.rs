@@ -22696,6 +22696,78 @@ impl Meter {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
             self.adaptive_wait_us += h_us[HITCH_ADAPTIVE_WAIT];
+            if !crate::pipeline::startup_active() && {
+                static FRAME_PROF_ON: OnceLock<bool> = OnceLock::new();
+                *FRAME_PROF_ON.get_or_init(|| {
+                    matches!(
+                        std::env::var("LARP_THREAD_PROF").ok().as_deref().map(str::trim),
+                        Some("1" | "true" | "on" | "yes")
+                    )
+                })
+            } {
+                #[derive(Default)]
+                struct FrameProfAcc {
+                    frames: u32,
+                    dt_us: u64,
+                    prep_us: u64,
+                    pre_prep_us: u64,
+                    thin_wait_us: u64,
+                    present_us: u64,
+                    gpu_wait_us: u64,
+                    heapfeed_us: u64,
+                    draws: u64,
+                    phases: [f64; 5],
+                    send_parts: [f64; 9],
+                    sync_ms: f64,
+                    relay_ms: f64,
+                }
+                thread_local! {
+                    static FRAME_PROF: std::cell::RefCell<FrameProfAcc> =
+                        std::cell::RefCell::new(FrameProfAcc::default());
+                }
+                FRAME_PROF.with(|cell| {
+                    let mut acc = cell.borrow_mut();
+                    acc.frames += 1;
+                    acc.dt_us += u64::from(dt_us);
+                    acc.prep_us += h_us[HITCH_PREP];
+                    acc.pre_prep_us += h_us[HITCH_PRE_PREP];
+                    acc.thin_wait_us += h_us[HITCH_THIN_WAIT];
+                    acc.present_us += h_us[HITCH_PRESENT];
+                    acc.gpu_wait_us += h_us[HITCH_GPU_WAIT];
+                    acc.heapfeed_us += h_us[HITCH_HEAPFEED];
+                    acc.draws += frame_draws;
+                    if let Some(sample) = detail.as_ref() {
+                        for (dst, src) in acc.phases.iter_mut().zip(sample.phases) {
+                            *dst += src;
+                        }
+                        for (dst, src) in acc.send_parts.iter_mut().zip(sample.send_parts) {
+                            *dst += src;
+                        }
+                        acc.sync_ms += sample.synchronous_ms;
+                        acc.relay_ms += sample.relay_ms;
+                    }
+                    if acc.frames == 120 {
+                        let n = 120.0;
+                        let [lock, setup, refresh, send, async_q] = acc.phases.map(|v| v / n);
+                        let [tiles, mips, tex, obj, pieces, buf, cq, card, close] =
+                            acc.send_parts.map(|v| v / n);
+                        tracing::info!(
+                            "FRAME_PROF (120fr): dt={:.2}ms prep={:.2}ms pre_prep={:.2}ms thin_wait={:.2}ms present={:.2}ms gpu_wait={:.2}ms heapfeed={:.2}ms draws={:.0} | submit(lock={lock:.2} setup={setup:.2} ref={refresh:.2} send={send:.2} async={async_q:.2} sync={:.2} relay={:.2}) | send(mips={mips:.2} tex={tex:.2} obj={obj:.2} buf={buf:.2} tiles={tiles:.2} pieces={pieces:.2} cq={cq:.2} card={card:.2} close={close:.2})",
+                            acc.dt_us as f64 / (n * 1e3),
+                            acc.prep_us as f64 / (n * 1e3),
+                            acc.pre_prep_us as f64 / (n * 1e3),
+                            acc.thin_wait_us as f64 / (n * 1e3),
+                            acc.present_us as f64 / (n * 1e3),
+                            acc.gpu_wait_us as f64 / (n * 1e3),
+                            acc.heapfeed_us as f64 / (n * 1e3),
+                            acc.draws as f64 / n,
+                            acc.sync_ms / n,
+                            acc.relay_ms / n,
+                        );
+                        *acc = FrameProfAcc::default();
+                    }
+                });
+            }
             crate::reflex::frame_load(crate::reflex::Load {
                 gpu_wait_us: h_us[HITCH_GPU_WAIT],
                 present_us: h_us[HITCH_PRESENT],
