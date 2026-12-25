@@ -104,9 +104,10 @@ const PATCH_A_BYTES: [u8; 16] = [
     0x66, 0x90, // nop2
 ];
 
-// Patch B1/B2: prefetch `#1` inner 64B matrix/bounds array (`rbp`, 104/600 samples = 17.3%).
-const PATCH_B1_RVA: usize = 0x0326_44F4;
-const PATCH_B1_EXPECTED: [u8; 10] = [0x48, 0x8D, 0x82, 0x98, 0x02, 0x00, 0x00, 0x48, 0x8B, 0x28];
+// Patch B1/B2: prefetch `#1` inner 64B array (`rbp`, 104/600 samples = 17.3%).
+// `0x32642df` jumps directly to `0x32644fb`: mov rbp, [rax]; mov rax, [rdx]; mov rcx, rdx.
+const PATCH_B1_RVA: usize = 0x0326_44FB;
+const PATCH_B1_EXPECTED: [u8; 9] = [0x48, 0x8B, 0x28, 0x48, 0x8B, 0x02, 0x48, 0x89, 0xD1];
 const PATCH_B2_RVA: usize = 0x0326_48E1;
 const PATCH_B2_EXPECTED: [u8; 11] = [0xC5, 0xF8, 0x28, 0x45, 0x20, 0xC4, 0xE2, 0x79, 0x18, 0x4D, 0x1C];
 
@@ -126,13 +127,13 @@ larp_rt_collector_prefetch_v2_begin:
     test eax, eax
     cmovne ecx, ebp
     sub ecx, edx
-    jbe 1f
+    jbe 3f
     cmp ecx, {lookahead}
     jbe 1f
     prefetcht0 [rdi + r14*8 + {lookahead_bytes}]
     mov rcx, [rdi + r14*8 + {lookahead_bytes}]
-    test rcx, rcx
-    jz 1f
+    cmp rcx, 0x10000
+    jb 1f
     prefetcht0 [rcx]
     prefetcht0 [rcx + 0xc0]
     prefetcht0 [rcx + 0x138]
@@ -143,10 +144,10 @@ larp_rt_collector_prefetch_v2_begin:
     test eax, eax
     cmovne ecx, ebp
     sub ecx, edx
+    jbe 3f
+    cmp ecx, 3
     jbe 2f
-    cmp ecx, 2
-    jbe 2f
-    mov rcx, [rdi + r14*8 + {mid_bytes}]
+    mov rcx, [rdi + r14*8 + {hop2_bytes}]
     cmp rcx, 0x10000
     jb 2f
     mov rcx, [rcx + 0x08]
@@ -154,6 +155,25 @@ larp_rt_collector_prefetch_v2_begin:
     jb 2f
     prefetcht0 [rcx + 0x50]
 2:
+    mov ecx, r15d
+    sub ecx, ebp
+    test eax, eax
+    cmovne ecx, ebp
+    sub ecx, edx
+    jbe 3f
+    cmp ecx, 2
+    jbe 3f
+    mov rcx, [rdi + r14*8 + {hop3_bytes}]
+    cmp rcx, 0x10000
+    jb 3f
+    mov rcx, [rcx + 0x08]
+    cmp rcx, 0x10000
+    jb 3f
+    mov rcx, [rcx + 0x50]
+    cmp rcx, 0x10000
+    jb 3f
+    prefetcht0 [rcx]
+3:
     mov rcx, [rsp + 0xa8]
     test rcx, rcx
     ret
@@ -162,12 +182,15 @@ larp_rt_collector_prefetch_v2_end:
     .globl larp_rt_rbp_warm_begin
     .globl larp_rt_rbp_warm_end
 larp_rt_rbp_warm_begin:
-    lea rax, [rdx + 0x298]
     mov rbp, [rax]
+    mov rax, [rdx]
+    mov rcx, rdx
     prefetcht0 [rbp]
     prefetcht0 [rbp + 0x40]
     prefetcht0 [rbp + 0x80]
     prefetcht0 [rbp + 0xc0]
+    prefetcht0 [rbp + 0x100]
+    prefetcht0 [rbp + 0x140]
     ret
 larp_rt_rbp_warm_end:
 
@@ -193,7 +216,8 @@ larp_rt_emit_prefetchw_end:
     ",
     lookahead = const LOOKAHEAD,
     lookahead_bytes = const LOOKAHEAD * RECORD_BYTES,
-    mid_bytes = const 2 * RECORD_BYTES,
+    hop2_bytes = const 3 * RECORD_BYTES,
+    hop3_bytes = const 2 * RECORD_BYTES,
 );
 
 fn stub() -> &'static [u8] {
@@ -289,7 +313,7 @@ fn verify_exact_span(base: usize, info: &larp_pe::ImageInfo, rva: usize, expecte
 }
 
 pub(super) fn install_v2(base: usize, info: &larp_pe::ImageInfo) {
-    // Patch C: 2-stage +4/+2 chase-prefetch inside `0x3262703`.
+    // Patch C: 3-stage +4/+3/+2 chase-prefetch inside `0x3262703`.
     let mut patch_c_ok = false;
     if let Err(e) = verify_loop(base, info) {
         tracing::warn!("RT collector v2 Patch C skipped: {e}");
@@ -312,7 +336,7 @@ pub(super) fn install_v2(base: usize, info: &larp_pe::ImageInfo) {
         Err(e) => tracing::warn!("RT collector v2 Patch A skipped: {e}"),
     }
 
-    // Patch B1/B2: prefetch `#1` inner 64B array (`rbp`) at `0x0326_44F4` and `0x0326_48E1`.
+    // Patch B1/B2: prefetch `#1` inner 64B array (`rbp`) at `0x0326_44FB` and `0x0326_48E1`.
     let mut patch_b1_ok = false;
     match verify_exact_span(base, info, PATCH_B1_RVA, &PATCH_B1_EXPECTED) {
         Ok(()) => match unsafe { larp_loader::call_stub(base + PATCH_B1_RVA, &PATCH_B1_EXPECTED, stub_rbp_warm()) } {
@@ -762,6 +786,21 @@ larp_rt_collector_run_excerpt:
         assert_eq!(insns[1].memory_displacement64(), 0x1d0);
         assert_eq!(insns[2].mnemonic(), Mnemonic::Nop);
 
+        // Verify Patch B1 stub decodes to the 3 replayed moves + 6 cache-line prefetches + ret.
+        let b1_dec: Vec<_> = Decoder::new(64, stub_rbp_warm(), DecoderOptions::NONE)
+            .iter()
+            .collect();
+        assert_eq!(b1_dec.len(), 10, "{b1_dec:?}");
+        assert_eq!((b1_dec[0].mnemonic(), b1_dec[0].op0_register(), b1_dec[0].memory_base()), (Mnemonic::Mov, Register::RBP, Register::RAX));
+        assert_eq!((b1_dec[1].mnemonic(), b1_dec[1].op0_register(), b1_dec[1].memory_base()), (Mnemonic::Mov, Register::RAX, Register::RDX));
+        assert_eq!((b1_dec[2].mnemonic(), b1_dec[2].op0_register(), b1_dec[2].op1_register()), (Mnemonic::Mov, Register::RCX, Register::RDX));
+        for (idx, disp) in [0u64, 0x40, 0x80, 0xc0, 0x100, 0x140].into_iter().enumerate() {
+            assert_eq!(b1_dec[3 + idx].mnemonic(), Mnemonic::Prefetcht0, "b1[{idx}]");
+            assert_eq!(b1_dec[3 + idx].memory_base(), Register::RBP, "b1[{idx}]");
+            assert_eq!(b1_dec[3 + idx].memory_displacement64(), disp, "b1[{idx}]");
+        }
+        assert_eq!(b1_dec[9].mnemonic(), Mnemonic::Ret);
+
         // Verify helper stubs end with ret and carry expected prefetch instructions.
         for (name, bytes, want) in [
             ("b1", stub_rbp_warm(), Mnemonic::Prefetcht0),
@@ -779,10 +818,19 @@ larp_rt_collector_run_excerpt:
         }
         let originals = Excerpt::new(None);
         let candidate = Excerpt::new(Some(stub_v2()));
-        let sub = Box::new([0u64; 16]);
+        let leaf = Box::new([0u64; 16]);
+        let mut sub_valid = Box::new([0u64; 16]);
+        sub_valid[10] = leaf.as_ptr() as u64; // +0x50 -> valid readable leaf
+        let mut sub_small = Box::new([0u64; 16]);
+        sub_small[10] = 0x100; // +0x50 -> small-int guard path
+        let sub_null = Box::new([0u64; 16]); // +0x50 -> null guard path
         let mut ents: Vec<[u64; 96]> = vec![[0u64; 96]; 24];
-        for e in &mut ents {
-            e[1] = sub.as_ptr() as u64; // +0x08 -> valid readable struct
+        for (idx, e) in ents.iter_mut().enumerate() {
+            e[1] = match idx % 4 {
+                0 | 2 => sub_valid.as_ptr() as u64,
+                1 => sub_small.as_ptr() as u64,
+                _ => sub_null.as_ptr() as u64,
+            }; // +0x08 -> valid/small/null +0x50 chase chains
         }
         for first in 0..=12 {
             for second in 0..=12 {
