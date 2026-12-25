@@ -37,9 +37,9 @@ pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
     Some(std::str::from_utf8(stamp).ok()?.trim_end_matches(';').to_owned())
 }
 
-const RELEASE_HOST: &str = "git.gtahub.pk";
-const RELEASE_API: &str = "https://git.gtahub.pk/api/v1/repos/Corazzione/Alesska/releases";
-const RELEASE_PAGE: &str = "https://git.gtahub.pk/Corazzione/Alesska/releases";
+const RELEASE_HOST: &str = "git.gtahub.st";
+const RELEASE_API: &str = "https://git.gtahub.st/api/v1/repos/Corazzione/Alesska/releases";
+const RELEASE_PAGE: &str = "https://git.gtahub.st/Corazzione/Alesska/releases";
 pub const ASSET_NAME: &str = "alesska-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -373,7 +373,7 @@ fn download_verified_zip(
     let asset_url = info
         .asset_url
         .as_deref()
-        .context("Release is missing vodka-win64.zip")?;
+        .context("Release is missing alesska-win64.zip")?;
     ensure!(
         allowed_update_url(asset_url),
         "Refusing download from an unknown host"
@@ -409,12 +409,12 @@ fn download_verified_zip(
     emit_progress(
         app,
         "downloading",
-        format!("Downloading VODKA v{}…", info.latest_version),
+        format!("Downloading Alesska v{}…", info.latest_version),
         0,
         info.asset_size,
     );
     let mut response = retry_interrupted_get(|| client.get(asset_url).send())
-        .context("Downloading vodka-win64.zip")?;
+        .context("Downloading alesska-win64.zip")?;
     ensure!(
         response.status().is_success(),
         "Update download returned HTTP {}",
@@ -855,7 +855,7 @@ mod tests {
         for origin in [
             "https://git.vodka.build", "https://download.vodka.build",
             "https://github.com", "https://api.github.com", "https://objects.githubusercontent.com",
-            "https://git.gtahub.pk:8443", "https://user@git.gtahub.pk", "http://git.gtahub.pk",
+            "https://git.gtahub.st:8443", "https://user@git.gtahub.st", "http://git.gtahub.st",
         ] {
             assert!(!allowed_update_url(origin));
             assert!(!allowed_redirect(&[url(RELEASE_API)], &url(origin)));
@@ -1588,7 +1588,7 @@ mod tests {
             ("v0.7.6", "14986", CHECKSUMS_NAME),
         ] {
             let original = url(&format!(
-                "https://git.gtahub.pk/Corazzione/Alesska/releases/download/{tag}/{name}"
+                "https://git.gtahub.st/Corazzione/Alesska/releases/download/{tag}/{name}"
             ));
             let attachment = url(&format!(
                 "https://lucia.st/git/Corazzione/Alesska/{tag}/{id}/{name}"
@@ -1619,7 +1619,7 @@ mod tests {
     #[test]
     fn mirror_redirect_cannot_switch_host_release_or_file() {
         let previous = [url(
-            "https://git.gtahub.pk/Corazzione/Alesska/releases/download/v0.7.7/SHA256SUMS.txt",
+            "https://git.gtahub.st/Corazzione/Alesska/releases/download/v0.7.7/SHA256SUMS.txt",
         )];
         for target in [
             "http://lucia.st/git/Corazzione/Alesska/v0.7.7/16108/SHA256SUMS.txt",
@@ -1650,13 +1650,13 @@ mod tests {
     fn mirror_attachment_is_terminal_and_cannot_serve_metadata_or_github() {
         let attachment = url("https://lucia.st/git/Corazzione/Alesska/v0.7.7/16108/SHA256SUMS.txt");
         for original in [
-            "https://git.gtahub.pk/api/v1/repos/Corazzione/Alesska/releases/latest",
+            "https://git.gtahub.st/api/v1/repos/Corazzione/Alesska/releases/latest",
             "https://github.com/skuza-oss/vodka/releases/download/v0.7.7/SHA256SUMS.txt",
         ] {
             assert!(!allowed_redirect(&[url(original)], &attachment));
         }
         let mirror =
-            url("https://git.gtahub.pk/Corazzione/Alesska/releases/download/v0.7.7/SHA256SUMS.txt");
+            url("https://git.gtahub.st/Corazzione/Alesska/releases/download/v0.7.7/SHA256SUMS.txt");
         assert!(!allowed_redirect(&[mirror.clone(), attachment], &mirror));
     }
 
@@ -1665,7 +1665,7 @@ mod tests {
     #[ignore]
     fn mirror_release_is_usable() {
         let info = check().expect("mirror answers");
-        assert_eq!(info.source, "git.gtahub.pk");
+        assert_eq!(info.source, "git.gtahub.st");
         assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
         assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
         println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);

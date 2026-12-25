@@ -24,30 +24,39 @@ use crate::{
     settings::{self, DEFAULT, SETTINGS, Values},
 };
 
-const VERSION: &str = "0.7.3.post1";
-const PACKAGE: &str = "virage-v0.7.3.post1-win-x64";
-// Built from audited VIrage v0.7.3 source (commit 051e97ea + shutdown/warmup fixes)
-// and pinned to the GTA Hub release that ships this package.
-const SHA256: &str = "6cf62eefc08fa4f4b754e2d645f490c2cffeb32c93f35244c0749e9d197d1423";
+const VERSION: &str = "0.7.3";
+const PACKAGE: &str = "virage-v0.7.3-win-x64";
+// Pinned to the official VIrage v0.7.3 GitHub release.
+const SHA256: &str = "157326c0b9a89ea5d6f0e2a7c1322a75779559e3c521ba218e2f1e714ef6be3d";
 
 const PACKAGE_URL: &str =
-    "https://git.gtahub.st/skuza/vodka/releases/download/v0.9.0/virage-v0.7.3.post1-win-x64.zip";
+    "https://github.com/VIrage-bench/VIrage/releases/download/v0.7.3/virage-v0.7.3-win-x64.zip";
 
 fn package_redirect(url: &str) -> bool {
-    let Some((id, file)) = url.strip_prefix("https://lucia.st/git/skuza/vodka/v0.9.0/")
-        .and_then(|path| path.split_once('/')) else {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
     };
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && file == format!("{PACKAGE}.zip")
+    parsed.scheme() == "https"
+        && parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && matches!(
+            parsed.host_str(),
+            Some("objects.githubusercontent.com" | "release-assets.githubusercontent.com")
+        )
 }
 
 #[test]
-fn benchmark_package_only_accepts_its_gtahub_attachment() {
-    let target = format!("https://lucia.st/git/skuza/vodka/v0.9.0/18745/{PACKAGE}.zip");
-    assert!(package_redirect(&target));
-    assert!(!package_redirect(&target.replace("lucia.st", "example.org")));
-    assert!(!package_redirect(&target.replace("v0.9.0", "v0.9.1")));
-    assert!(!package_redirect(&target.replace(PACKAGE, "other")));
+fn benchmark_package_only_accepts_github_asset_redirects() {
+    assert!(package_redirect(
+        "https://objects.githubusercontent.com/github-production-release-asset-2e65be/12345"
+    ));
+    assert!(package_redirect(
+        "https://release-assets.githubusercontent.com/github-production-release-asset/12345"
+    ));
+    assert!(!package_redirect("https://example.org/virage.zip"));
+    assert!(!package_redirect("http://objects.githubusercontent.com/12345"));
+    assert!(!package_redirect("https://user@objects.githubusercontent.com/12345"));
 }
 const DISTURBED: &str = "Benchmark was disturbed by background load or window focus loss.";
 const DOWNLOAD_LIMIT: u64 = 256 * 1024 * 1024;
