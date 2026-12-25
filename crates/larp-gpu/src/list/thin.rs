@@ -977,15 +977,26 @@ const SPINNERS_MOST: usize = 2;
 /// to disable.
 fn spin_us() -> u32 {
     static US: OnceLock<u32> = OnceLock::new();
-    *US.get_or_init(|| spin_us_from(std::env::var("LARP_THIN_SPIN_US").ok().as_deref()))
+    *US.get_or_init(|| {
+        spin_us_for(
+            std::env::var("LARP_THIN_SPIN_US").ok().as_deref(),
+            crate::host::ccd_split_active(),
+        )
+    })
 }
 
-fn spin_us_from(asked: Option<&str>) -> u32 {
+fn spin_us_for(asked: Option<&str>, ccd_split: bool) -> u32 {
+    let default = if ccd_split { 200 } else { 150 };
     match asked.map(str::trim) {
-        None | Some("") => 150,
+        None | Some("") => default,
         Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => 0,
-        Some(v) => v.parse::<u32>().unwrap_or(150).min(200),
+        Some(v) => v.parse::<u32>().unwrap_or(default).min(200),
     }
+}
+
+#[cfg(test)]
+fn spin_us_from(asked: Option<&str>) -> u32 {
+    spin_us_for(asked, false)
 }
 
 /// One thread's spin before it sleeps, sized by whether the last ones paid:
@@ -1511,14 +1522,25 @@ enum PriorityMode {
 
 impl PriorityMode {
     fn parse(asked: Option<&str>) -> Self {
+        Self::parse_for(asked, false)
+    }
+
+    fn parse_for(asked: Option<&str>, ccd_split: bool) -> Self {
         match asked.map(str::trim) {
             Some("0" | "normal" | "off" | "NORMAL" | "OFF") => Self::Normal,
             Some(
                 "1" | "on" | "true" | "above" | "above_normal" | "always" | "ON" | "TRUE" | "ABOVE" | "ABOVE_NORMAL"
                 | "ALWAYS",
             ) => Self::AboveNormal,
+            Some("demand" | "auto" | "DEMAND" | "AUTO") => Self::Demand,
             Some(s) if s.eq_ignore_ascii_case("normal-unthrottled") => Self::NormalUnthrottled,
-            _ => Self::Demand,
+            _ => {
+                if ccd_split {
+                    Self::AboveNormal
+                } else {
+                    Self::Demand
+                }
+            }
         }
     }
 
@@ -1545,7 +1567,12 @@ impl PriorityMode {
 
 fn priority_mode() -> PriorityMode {
     static MODE: OnceLock<PriorityMode> = OnceLock::new();
-    *MODE.get_or_init(|| PriorityMode::parse(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+    *MODE.get_or_init(|| {
+        PriorityMode::parse_for(
+            std::env::var("LARP_THIN_PRIORITY").ok().as_deref(),
+            crate::host::ccd_split_active(),
+        )
+    })
 }
 
 #[inline]
@@ -3434,7 +3461,7 @@ fn threads() -> usize {
         let logical = translator_logical();
         let base = threads_for(logical, STREAM_TOPOLOGY.get().map_or(0, |t| t.0), explicit, cap_16t());
         if explicit.is_none() && crate::host::ccd_split_active() && logical >= 12 {
-            base.max(8)
+            base.max(10)
         } else {
             base
         }
@@ -5937,6 +5964,27 @@ mod scheduler_tests {
             assert_eq!(priority_for(Some(asked)), 1);
             assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::AboveNormal);
         }
+    }
+
+    #[test]
+    fn ccd_split_defaults_for_priority_and_spin_us() {
+        for asked in [None, Some(""), Some("unrecognized")] {
+            assert_eq!(PriorityMode::parse_for(asked, true), PriorityMode::AboveNormal);
+            assert_eq!(PriorityMode::parse_for(asked, false), PriorityMode::Demand);
+        }
+        assert_eq!(PriorityMode::parse_for(Some("demand"), true), PriorityMode::Demand);
+        assert_eq!(PriorityMode::parse_for(Some("auto"), true), PriorityMode::Demand);
+        assert_eq!(PriorityMode::parse_for(Some("0"), true), PriorityMode::Normal);
+        assert_eq!(PriorityMode::parse_for(Some("always"), false), PriorityMode::AboveNormal);
+
+        assert_eq!(spin_us_for(None, true), 200);
+        assert_eq!(spin_us_for(Some(""), true), 200);
+        assert_eq!(spin_us_for(None, false), 150);
+        assert_eq!(spin_us_for(Some(""), false), 150);
+        assert_eq!(spin_us_for(Some("0"), true), 0);
+        assert_eq!(spin_us_for(Some("off"), true), 0);
+        assert_eq!(spin_us_for(Some("120"), true), 120);
+        assert_eq!(spin_us_for(Some("500"), false), 200);
     }
 
     #[test]

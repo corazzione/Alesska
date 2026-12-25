@@ -37,7 +37,7 @@ fn min_weight() -> u64 {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| {
                 if crate::host::ccd_split_active() {
-                    128
+                    64
                 } else if crate::host::effective_frame_threads() <= 16 {
                     512
                 } else {
@@ -53,7 +53,7 @@ fn split_max_inflight() -> u64 {
         std::env::var("LARP_SEND_AS_PREPARED_MAX_INFLIGHT")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or_else(|| if crate::host::ccd_split_active() { 3 } else { 2 })
+            .unwrap_or_else(|| if crate::host::ccd_split_active() { 6 } else { 2 })
     })
 }
 
