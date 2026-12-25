@@ -3051,6 +3051,7 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     P11_SPLIT_ACTIVE_THIS_FRAME.store(p11_split, Ordering::Release);
     P78_SPLIT_ACTIVE_THIS_FRAME.store(p78_split, Ordering::Release);
     let before = LATE_PRODUCER_BIASES.get();
+    let prof_t0 = lighting_prof_enabled().then(std::time::Instant::now);
     let result = original(list, b, c, d);
     // Wake any worker whose start was still deferred before the frame's
     // flags go. Split roles do not depend on these flags (a part is known by
@@ -3065,6 +3066,33 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     SPLIT_4WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     P11_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     P78_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
+    if let Some(t0) = prof_t0 {
+        thread_local! {
+            static RUN_PROF: std::cell::Cell<(Option<std::time::Instant>, u64, u64, u32)> =
+                const { std::cell::Cell::new((None, 0, 0, 0)) };
+        }
+        let now = std::time::Instant::now();
+        let dur_us = now.saturating_duration_since(t0).as_micros() as u64;
+        RUN_PROF.with(|cell| {
+            let (prev_end, sum_dur, sum_gap, count) = cell.get();
+            let gap_us = prev_end.map_or(0, |e| t0.saturating_duration_since(e).as_micros() as u64);
+            let sum_dur = sum_dur + dur_us;
+            let sum_gap = sum_gap + gap_us;
+            let count = count + 1;
+            if count == 120 {
+                let dur_ms = (sum_dur as f64) / 120_000.0;
+                let gap_ms = (sum_gap as f64) / 120_000.0;
+                let tot_ms = dur_ms + gap_ms;
+                let eff_fps = if tot_ms > 0.0 { 1000.0 / tot_ms } else { 0.0 };
+                tracing::info!(
+                    "RUN_PHASES_PROF (120fr): run_phases={dur_ms:.2}ms between={gap_ms:.2}ms total={tot_ms:.2}ms eff_fps={eff_fps:.1} (4way={split_4way} p11={p11_split} p78={p78_split})"
+                );
+                cell.set((Some(now), 0, 0, 0));
+            } else {
+                cell.set((Some(now), sum_dur, sum_gap, count));
+            }
+        });
+    }
     // Report weight adjustments outside the title queue lock. A bias need
     // not change the final order (for example, A1 may hold the only credit).
     let biases = LATE_PRODUCER_BIASES.get();
