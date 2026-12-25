@@ -324,9 +324,23 @@ pub fn texture_drop() -> u32 {
 /// stepped by the frame ([`pressure_tick`]), not here: the title chooses
 /// bands only when it looks at a texture again, which may be seldom.
 /// (LarpCity PR #5691.)
+/// `LARP_NEAR_BAND_FLOOR=1`: opt-in (vodka-rdna PR #23) — at maximum
+/// streaming pressure (`MOST_PRESSURE`), keep one extra mip level on the
+/// nearest band (`band == 3`, drop 1 instead of 2) to reduce blurry close
+/// textures on 8 GB cards.
+fn near_band_floor() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_NEAR_BAND_FLOOR").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "true" | "yes" | "ON" | "TRUE" | "YES")
+        )
+    })
+}
+
 pub fn band_drop(band: u32) -> u32 {
     BAND_CALLS.fetch_add(1, Relaxed);
-    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+    texture_drop().max(adaptive_drop_with_floor(PRESSURE_LEVEL.load(Relaxed) as u32, band, near_band_floor()))
 }
 
 /// Bands chosen since the start, for the pressure's periodic line.
@@ -339,7 +353,12 @@ static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
 /// Each step changes the request by at most one mip per band. The
 /// stream_band hook saturates at band 0. Only emergency pressure takes
 /// two mips off band 3 (#1905).
+#[cfg(test)]
 pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
+    adaptive_drop_with_floor(level, band, false)
+}
+
+fn adaptive_drop_with_floor(level: u32, band: u32, near_floor: bool) -> u32 {
     const DROPS: [[u32; 4]; MOST_PRESSURE as usize + 1] = [
         [0, 0, 0, 0],
         [1, 1, 0, 0],
@@ -347,7 +366,12 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
         [3, 2, 1, 1],
         [3, 2, 2, 2],
     ];
-    DROPS[level.min(MOST_PRESSURE) as usize][band.min(3) as usize]
+    let level = level.min(MOST_PRESSURE);
+    let band = band.min(3);
+    if near_floor && level == MOST_PRESSURE && band == 3 {
+        return 1;
+    }
+    DROPS[level as usize][band as usize]
 }
 
 /// The streaming pressure: how far the streamed textures are thinned below
