@@ -1807,7 +1807,7 @@ mod generation_tests {
             Some(v.record_on(1024, true, 3))
         };
         let mut cached = None;
-        assert!(super::title_scratch(0, &[], 256, true, &mut cached).is_err());
+        assert!(super::title_scratch(&mut super::ShadowCache::new(false), 0, &[], 256, true, &mut cached).is_err());
         assert!(prepare(super::checked_title_scratch(0x1001, 1024, 256)).is_none());
         assert!(prepare(super::checked_title_scratch(0x1000, 512, 256)).is_none());
         assert!(!COPY_ACCESS.lock().unwrap().contains_key(&dest));
@@ -4125,6 +4125,174 @@ struct Job {
 ///
 /// Each structure is built at its destination, in the block of the title's structure memory
 /// it lies in, when its host size fits the range the title gave it ([`placed`], decided here,
+/// Minimum batch size before `built()` and `rehydrated()` fan prebuild sizing
+/// out to `shadow::wide_for_each`.
+const PARALLEL_SIZE_MIN: usize = 16;
+
+fn parse_rt_opt_in(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+fn parse_rt_parallel_sizing(raw: Option<&str>) -> bool {
+    parse_rt_opt_in(raw)
+}
+
+/// Opt-in: whether `built()` and `rehydrated()` parallelize
+/// `GetRaytracingAccelerationStructurePrebuildInfo` across `shadow::wide_for_each` for batches
+/// of at least [`PARALLEL_SIZE_MIN`] descriptions (`LARP_RT_PARALLEL_SIZING`, default off;
+/// `1`/`on`/`true`/`yes` enables).
+fn rt_parallel_sizing_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_rt_parallel_sizing(std::env::var("LARP_RT_PARALLEL_SIZING").ok().as_deref()))
+}
+
+fn parse_rt_span_cache(raw: Option<&str>) -> bool {
+    rt_default_on(raw)
+}
+
+/// Whether `built()` and `rehydrated()` use the per-call 4-entry [`ShadowCache`] backed by
+/// `shadow::try_find_with_span` (`LARP_RT_SPAN_CACHE`, default on; `0`/`off`/`false`/`no` disables
+/// and calls `shadow::find` directly).
+fn rt_span_cache_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_rt_span_cache(std::env::var("LARP_RT_SPAN_CACHE").ok().as_deref()))
+}
+
+/// Opt-in: build rehydrated BLASes with `PREFER_FAST_BUILD` instead of `PREFER_FAST_TRACE`
+/// when `LARP_RT_REHYDRATE_FAST_BUILD=1/on/true/yes` (default off).
+fn parse_rehydrate_fast_build(raw: Option<&str>) -> bool {
+    parse_rt_opt_in(raw)
+}
+
+fn rehydrate_fast_build() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_rehydrate_fast_build(std::env::var("LARP_RT_REHYDRATE_FAST_BUILD").ok().as_deref()))
+}
+
+fn apply_rehydrate_fast_build(top: bool, flags: u32) -> u32 {
+    if top {
+        return flags;
+    }
+    let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    (flags & !fast_trace) | fast_build
+}
+
+/// Small 4-entry direct-mapped/ring cache of resolved address spans keyed by a table epoch.
+struct SpanCache<T> {
+    seq: u64,
+    entries: [Option<(T, u64, u64, u64)>; 4],
+    next: usize,
+}
+
+impl<T> Default for SpanCache<T> {
+    fn default() -> Self {
+        Self { seq: 0, entries: [None, None, None, None], next: 0 }
+    }
+}
+
+impl<T: Clone> SpanCache<T> {
+    /// Looks up `[at, at + len.max(1))` in the cached spans for `seq`, falling back to `lookup`
+    /// on a miss or when `seq` advances (which clears all entries). Exact-only 1-byte sentinels
+    /// (`until <= from.saturating_add(1)`) are not cached so they cannot evict real multi-byte spans.
+    fn get_with(
+        &mut self,
+        seq: u64,
+        at: u64,
+        len: u64,
+        lookup: impl FnOnce(u64, u64) -> Option<(T, u64, u64, u64)>,
+    ) -> Option<T> {
+        if seq != self.seq {
+            self.entries = [None, None, None, None];
+            self.seq = seq;
+        }
+        let end = at.checked_add(len.max(1))?;
+        for entry in self.entries.iter().flatten() {
+            if entry.1 <= at && at < entry.2 && end <= entry.3 {
+                return Some(entry.0.clone());
+            }
+        }
+        let (value, from, until, span_end) = lookup(at, len)?;
+        if until > from.saturating_add(1) {
+            self.entries[self.next] = Some((value.clone(), from, until, span_end));
+            self.next = (self.next + 1) & 3;
+        }
+        Some(value)
+    }
+}
+
+/// Per-call cache of [`crate::shadow::Shadow`] spans invalidated whenever
+/// [`crate::shadow::opened`] advances. Set `LARP_RT_SPAN_CACHE=0` to bypass.
+struct ShadowCache {
+    enabled: bool,
+    spans: SpanCache<Arc<crate::shadow::Shadow>>,
+}
+
+impl ShadowCache {
+    fn new(enabled: bool) -> Self {
+        Self { enabled, spans: SpanCache::default() }
+    }
+
+    fn for_call() -> Self {
+        Self::new(rt_span_cache_enabled())
+    }
+
+    #[inline]
+    fn find(&mut self, at: u64, len: u64) -> Option<Arc<crate::shadow::Shadow>> {
+        if !self.enabled {
+            return crate::shadow::find(at, len);
+        }
+        self.spans
+            .get_with(crate::shadow::opened(), at, len, |a, l| crate::shadow::try_find_with_span(a, l).ok().flatten())
+    }
+}
+
+fn size_items_parallel_with<T: Send + 'static>(
+    enabled: bool,
+    items: &mut Vec<T>,
+    work_fn: impl Fn(&mut T) + Send + Sync + 'static,
+) {
+    if enabled && items.len() >= PARALLEL_SIZE_MIN {
+        let total = items.len();
+        let chunk_size = (total / 5).max(4);
+        let n_chunks = total.div_ceil(chunk_size);
+        let mut head = std::mem::take(items);
+        let mut work: Vec<(usize, Vec<T>)> = Vec::with_capacity(n_chunks);
+        for slot in (1..n_chunks).rev() {
+            let start = slot * chunk_size;
+            work.push((slot, head.split_off(start)));
+        }
+        work.push((0, head));
+        let slots: Arc<Vec<Mutex<Option<Vec<T>>>>> =
+            Arc::new((0..n_chunks).map(|_| Mutex::new(None)).collect());
+        let slots_out = slots.clone();
+        let work_fn = Arc::new(work_fn);
+        crate::shadow::wide_for_each(work, move |(slot, mut chunk)| {
+            let _z = larp_tracy::zone!("rt built: size_job");
+            for item in &mut chunk {
+                work_fn(item);
+            }
+            *slots_out[slot].lock().unwrap_or_else(|e| e.into_inner()) = Some(chunk);
+        });
+        if let Some(first) = slots[0].lock().unwrap_or_else(|e| e.into_inner()).take() {
+            *items = first;
+        }
+        for slot in &slots[1..] {
+            if let Some(chunk) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                items.extend(chunk);
+            }
+        }
+    } else {
+        let _z = larp_tracy::zone!("rt built: size_job");
+        for item in items.iter_mut() {
+            work_fn(item);
+        }
+    }
+}
+
 /// where no lock of the layer is held: the arena's entries take a lock of the title's), with
 /// the scratch the title gave it ([`title_scratch`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
@@ -4144,17 +4312,30 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let scratches: smallvec::SmallVec<[u64; 16]> =
         (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
+    let mut shadows = ShadowCache::for_call();
+    let parallel_sizing = rt_parallel_sizing_enabled() && (count as usize) >= PARALLEL_SIZE_MIN;
     let mut pending: smallvec::SmallVec<[(Job, usize); 16]> = smallvec::SmallVec::with_capacity(count as usize);
     let mut has_updates = false;
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
+        if let Some(mut job) = job(&mut shadows, dest, d + 8) {
             job.posts = posts;
-            size_job(ready, &mut job);
+            if !parallel_sizing {
+                size_job(ready, &mut job);
+            }
             has_updates |= job.flags & PERFORM_UPDATE != 0;
             pending.push((job, i as usize));
+        }
+    }
+    if parallel_sizing && pending.len() >= PARALLEL_SIZE_MIN {
+        let mut batch: Vec<(Job, usize)> = pending.drain(..).collect();
+        size_items_parallel_with(true, &mut batch, move |(job, _)| size_job(ready, job));
+        pending.extend(batch);
+    } else if parallel_sizing {
+        for (job, _) in &mut pending {
+            size_job(ready, job);
         }
     }
     // Look up standing sizes for all update jobs under a single `MAP` read lock
@@ -4196,7 +4377,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         };
         let scratch_need = job.scratch_size(standing.is_some());
         let full_tlas = job.top && ready.rt_host.full_tlas_builds;
-        let Ok(scratch) = title_scratch(scratches[i], &ordered_scratches, scratch_need, full_tlas, &mut last_scratch)
+        let Ok(scratch) =
+            title_scratch(&mut shadows, scratches[i], &ordered_scratches, scratch_need, full_tlas, &mut last_scratch)
         else { continue };
         let Some(placement) = placed(job.dest, need, job.top, what) else {
             discarded.push(job.dest);
@@ -4297,6 +4479,7 @@ fn checked_title_scratch(gpu: u64, range: u64, need: u64) -> Option<(u64, u64)> 
 /// counted, when missing, unowned or misaligned. A short range is refused
 /// except for full TLAS builds, which can use private scratch (Ok(None)).
 fn title_scratch(
+    shadows: &mut ShadowCache,
     at: u64,
     all: &[u64],
     need: u64,
@@ -4312,7 +4495,7 @@ fn title_scratch(
     {
         hit
     } else {
-        let Some(found) = crate::shadow::find(at, 1).filter(|c| c.owned()) else {
+        let Some(found) = shadows.find(at, 1).filter(|c| c.owned()) else {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
@@ -4441,7 +4624,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
-    let mut jobs = Vec::new();
+    let mut shadows = ShadowCache::for_call();
     // (the description's index, its address, its destination)
     let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
         .filter_map(|i| {
@@ -4453,17 +4636,47 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     // resource is loaded (or names one where its memory was not seen taken back).
     let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
-    for (i, d, dest) in dests {
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = i;
-        if let Some(mut job) = job(dest, d + 8) {
-            job.flags = rehydrate_flags(job.flags, job.top, ready.rt_host.compact_prebuilt_rt);
-            size_job(ready, &mut job);
+    let fast_build = rehydrate_fast_build();
+    let parallel_sizing = rt_parallel_sizing_enabled() && dests.len() >= PARALLEL_SIZE_MIN;
+    let jobs = if !parallel_sizing {
+        let mut jobs = Vec::with_capacity(dests.len());
+        for (i, d, dest) in dests {
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = i;
+            if let Some(mut job) = job(&mut shadows, dest, d + 8) {
+                job.flags = rehydrate_flags(job.flags, job.top, ready.rt_host.compact_prebuilt_rt);
+                if fast_build {
+                    job.flags = apply_rehydrate_fast_build(job.top, job.flags);
+                }
+                size_job(ready, &mut job);
+                #[cfg(feature = "diagnostics")]
+                leaf_flags(&job, d, cpu as u64, i);
+                jobs.push(job);
+            }
+        }
+        jobs
+    } else {
+        let mut parsed: Vec<(usize, Job)> = Vec::with_capacity(dests.len());
+        for (i, d, dest) in dests {
+            if let Some(mut job) = job(&mut shadows, dest, d + 8) {
+                job.flags = rehydrate_flags(job.flags, job.top, ready.rt_host.compact_prebuilt_rt);
+                if fast_build {
+                    job.flags = apply_rehydrate_fast_build(job.top, job.flags);
+                }
+                parsed.push((i as usize, job));
+            }
+        }
+        size_items_parallel_with(true, &mut parsed, move |(_, job)| size_job(ready, job));
+        let mut jobs = Vec::with_capacity(parsed.len());
+        for (i, job) in parsed {
             #[cfg(feature = "diagnostics")]
-            leaf_flags(&job, d, cpu as u64, i);
+            leaf_flags(&job, descs as u64 + (i as u64) * 48, cpu as u64, i as u64);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = i;
             jobs.push(job);
         }
-    }
+        jobs
+    };
     record(list, jobs, true);
 }
 
@@ -5039,7 +5252,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
 
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
 /// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
-fn job(dest: u64, inputs: u64) -> Option<Job> {
+fn job(shadows: &mut ShadowCache, dest: u64, inputs: u64) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         discard(dest);
@@ -5079,7 +5292,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     if top {
         // 64-byte instance descriptions in title memory.
         let len = u64::from(count) * 64;
-        let Some(copy) = crate::shadow::find(at, len).filter(|c| c.left(at) >= len) else {
+        let Some(copy) = shadows.find(at, len).filter(|c| c.left(at) >= len) else {
             return refuse(Refusal::NoCopy);
         };
         let gpu = copy.gpu(at);
@@ -5106,7 +5319,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     // local until all geometries pass validation.
     let mut copies = GeometryCopies::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, &mut copies) {
+        match geometry(shadows, at + i * 56, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
@@ -5737,6 +5950,7 @@ type GeometryCopies = smallvec::SmallVec<[(Arc<crate::shadow::Shadow>, u64, u64)
 /// `Transform3x4` is set by [`place_transforms`]), and its title side.
 #[allow(clippy::type_complexity)]
 fn geometry(
+    shadows: &mut ShadowCache,
     g: u64,
     copies: &mut GeometryCopies,
 ) -> Result<
@@ -5753,7 +5967,7 @@ fn geometry(
         describe(g, 0)?;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
     let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
-        let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
+        let c = shadows.find(at, len).ok_or(Refusal::NoCopy)?;
         if c.left(at) < len {
             return Err(Refusal::NoCopy);
         }
@@ -9900,7 +10114,7 @@ mod prebuilt_tests {
         let header = [0u32; 6];
         let mut jobs: Vec<_> = [pinned, free, compacting, pinned, free]
             .into_iter()
-            .map(|at| job(at, header.as_ptr() as u64).unwrap())
+            .map(|at| job(&mut ShadowCache::new(false), at, header.as_ptr() as u64).unwrap())
             .collect();
         let mut writer = ListAccess::new(3);
         writer.claim_jobs(&mut jobs);
@@ -11229,5 +11443,107 @@ mod cpu_overhaul_tests {
                 .ok()?;
         }
         r
+    }
+}
+
+#[cfg(test)]
+mod wave2_rt_tests {
+    #[test]
+    fn span_cache_hits_evicts_and_invalidates_on_seq() {
+        let mut cache = super::SpanCache::<u32>::default();
+        let lookups = std::cell::Cell::new(0u32);
+        let fetch = |val: u32, from: u64, until: u64, end: u64| {
+            lookups.set(lookups.get() + 1);
+            Some((val, from, until, end))
+        };
+
+        assert_eq!(cache.get_with(1, 0x1000, 64, |_, _| fetch(1, 0x1000, 0x2000, 0x4000)), Some(1));
+        assert_eq!(lookups.get(), 1);
+        assert_eq!(cache.get_with(1, 0x1800, 128, |_, _| fetch(99, 0, 0, 0)), Some(1));
+        assert_eq!(lookups.get(), 1);
+        // Exact-only 1-byte sentinel (`until == from + 1`) is returned without caching or evicting.
+        assert_eq!(cache.get_with(1, 0x1f00, 0x3000, |_, _| fetch(2, 0x1f00, 0x1f01, 0x5000)), Some(2));
+        assert_eq!(lookups.get(), 2);
+        assert_eq!(cache.get_with(1, 0x1f00, 0x3000, |_, _| fetch(20, 0x1f00, 0x1f01, 0x5000)), Some(20));
+        assert_eq!(lookups.get(), 3);
+        assert_eq!(cache.get_with(1, 0x1800, 128, |_, _| fetch(99, 0, 0, 0)), Some(1));
+        assert_eq!(lookups.get(), 3);
+        // Advancing `seq` invalidates all cached spans.
+        assert_eq!(cache.get_with(2, 0x1800, 128, |_, _| fetch(3, 0x1000, 0x2000, 0x4000)), Some(3));
+        assert_eq!(lookups.get(), 4);
+        assert_eq!(cache.get_with(2, 0x3000, 16, |_, _| fetch(4, 0x3000, 0x3100, 0x3200)), Some(4));
+        assert_eq!(cache.get_with(2, 0x4000, 16, |_, _| fetch(5, 0x4000, 0x4100, 0x4200)), Some(5));
+        assert_eq!(cache.get_with(2, 0x5000, 16, |_, _| fetch(6, 0x5000, 0x5100, 0x5200)), Some(6));
+        assert_eq!(cache.get_with(2, 0x6000, 16, |_, _| fetch(7, 0x6000, 0x6100, 0x6200)), Some(7));
+        assert_eq!(lookups.get(), 8);
+        assert_eq!(cache.get_with(2, 0x1800, 16, |_, _| fetch(8, 0x1000, 0x2000, 0x4000)), Some(8));
+        assert_eq!(lookups.get(), 9);
+    }
+
+    #[test]
+    fn rt_parallel_sizing_and_span_cache_env_parsing() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("FALSE"), Some(" no ")] {
+            assert!(!super::parse_rt_parallel_sizing(off), "parallel sizing should default off for {off:?}");
+        }
+        for on in [Some("1"), Some("on"), Some("TRUE"), Some(" yes ")] {
+            assert!(super::parse_rt_parallel_sizing(on), "parallel sizing should enable for {on:?}");
+        }
+        for on in [None, Some(""), Some("1"), Some("on"), Some("TRUE"), Some(" yes ")] {
+            assert!(super::parse_rt_span_cache(on), "span cache should default on for {on:?}");
+        }
+        for off in [Some("0"), Some("off"), Some("FALSE"), Some(" no ")] {
+            assert!(!super::parse_rt_span_cache(off), "span cache should disable for {off:?}");
+        }
+    }
+
+    #[test]
+    fn apply_rehydrate_fast_build_rewrites_blas_only() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        };
+        let compact = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        assert_eq!(super::apply_rehydrate_fast_build(false, compact | fast_trace), compact | fast_build);
+        assert_eq!(super::apply_rehydrate_fast_build(true, compact | fast_trace), compact | fast_trace);
+    }
+
+    #[test]
+    fn parse_rehydrate_fast_build_defaults_off_and_honors_enable() {
+        assert!(!super::parse_rehydrate_fast_build(None));
+        assert!(!super::parse_rehydrate_fast_build(Some("")));
+        assert!(!super::parse_rehydrate_fast_build(Some("0")));
+        assert!(!super::parse_rehydrate_fast_build(Some("off")));
+        assert!(!super::parse_rehydrate_fast_build(Some("FALSE")));
+        assert!(!super::parse_rehydrate_fast_build(Some("no")));
+        assert!(super::parse_rehydrate_fast_build(Some("1")));
+        assert!(super::parse_rehydrate_fast_build(Some("on")));
+        assert!(super::parse_rehydrate_fast_build(Some("true")));
+        assert!(super::parse_rehydrate_fast_build(Some(" yes ")));
+    }
+
+    #[test]
+    fn size_items_parallel_with_honors_disable_and_preserves_order() {
+        for enabled in [false, true] {
+            for len in [0usize, 1, 15, 16, 17, 64, 100] {
+                let mut items: Vec<(usize, u32)> = (0..len).map(|i| (i, 0)).collect();
+                super::size_items_parallel_with(enabled, &mut items, |(idx, count)| {
+                    *idx = (*idx).wrapping_mul(3).wrapping_add(7);
+                    *count += 1;
+                });
+                let expected: Vec<(usize, u32)> = (0..len)
+                    .map(|i| (i.wrapping_mul(3).wrapping_add(7), 1))
+                    .collect();
+                assert_eq!(items, expected, "order/transform mismatch for enabled={enabled} len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn job_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<super::Job>();
     }
 }

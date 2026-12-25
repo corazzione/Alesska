@@ -239,6 +239,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Three switches in a table of the title's (`apps/larp`, `gi_ultra`); no shader changes.
     "LARP_FULL_REFLECTIONS",
     "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_TIGHT_ALIGNMENT", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
+    "LARP_ALLOC_ASYNC_RESET", "LARP_ALLOC_PREWARM",
     // How many host lists take the same title recordings, in the same order.
     "LARP_CARRIERS", "LARP_CARRIER_SMALL_WORDS", "LARP_CARRIER_MAX_WORDS", "LARP_CARRIER_MAX_SEGMENTS",
     "LARP_CARRIER_RUN_WORDS",
@@ -462,6 +463,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_COMPACT_PREBUILT",
     "LARP_RT_COMPACT_MOST",
     "LARP_RT_SLAB_HEAPS",
+    "LARP_RT_SPAN_CACHE",
+    "LARP_RT_PARALLEL_SIZING",
+    "LARP_RT_REHYDRATE_FAST_BUILD",
     // Read at run time only, never by the translator or a host description:
     // the Streamline swap chain's buffer count (`streamline`), whether helper
     // lists join the submission's batch (`host`), whether a dispatch tracing
@@ -1426,6 +1430,7 @@ mod tests {
             "LARP_CUT_PSO_PRELOAD", "LARP_WARM_SIBLINGS",
             "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD", "LARP_AMD_FAST_FP",
             "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_TIGHT_ALIGNMENT", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
+    "LARP_ALLOC_ASYNC_RESET", "LARP_ALLOC_PREWARM",
             "LARP_DLSS_MASK_COMBINE", "LARP_KEPT_HOLES_CREDIT",
             "LARP_RESET_TARGET_VIEWS", "LARP_DLSS_BIAS_MASK", "LARP_ALIAS_SHARE", "LARP_ALIAS_OWN", "LARP_ALIAS_WHOLE", "LARP_ALIAS_SHARE_MIN",
             "LARP_PLACED_DROP_EVICT",
@@ -1603,6 +1608,7 @@ mod tests {
         for key in [
             "LARP_RT_COMPACT_PREBUILT", "LARP_RT_COMPACT_MOST", "LARP_RT_SLAB_HEAPS", "LARP_RT_FULL_TLAS",
             "LARP_RT_ORDER_POSITION_COPIES", "LARP_RT_MAX_BATCH", "LARP_RT_STAGE_POST_BUILD",
+            "LARP_RT_SPAN_CACHE", "LARP_RT_PARALLEL_SIZING", "LARP_RT_REHYDRATE_FAST_BUILD",
         ] {
             assert!(!affects_blobs(OsStr::new(key)));
             for value in ["0", "1", "256"] {
