@@ -5002,7 +5002,7 @@ fn p11_split_enabled() -> bool {
 
 fn p11_split_6b_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| default_on(std::env::var("LARP_P11_SPLIT_6B").ok().as_deref()))
+    *ON.get_or_init(|| default_off(std::env::var("LARP_P11_SPLIT_6B").ok().as_deref()))
 }
 
 fn parse_p78_split(val: Option<&str>, ccd_split: bool) -> bool {
