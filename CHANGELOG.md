@@ -13,9 +13,12 @@ Major CPU, scheduler, memory-path, and descriptor-table optimization update over
 - **AMD & launcher fixes:** canonical `git.gtahub.st` release/updater host and live VIrage v0.7.3 URL, direct claim of `NOT_QUEUED` pipelines in `wait_for`, and skipped default NVIDIA driver-cache scan on AMD GPUs.
 - **Opt-in diagnostics:** added zero-overhead opt-in profilers (`LARP_THREAD_PROF`, `LARP_PC_PROF`, `LARP_FRAME_PROF`, `LARP_P78_RIP_PROF`, `LARP_THIN_OP_PROF`, `LARP_BIND_PROF`, `LARP_BL_PROF` with TLS batching).
 - **Credits:** incorporates/adapts techniques from `vodka-rdna` (PR #4/#5/#6/#7/#8/#10), `larp-more-better`, `freaky-larp`, and `recompdev/tequila`.
+- **Official mirrors:** primary Forgejo repository at `https://git.gtahub.pk/Corazzione/Alesska` and public GitHub mirror at `https://github.com/corazzione/Alesska` (for PortWatch Lab submissions and releases).
 
 ### Performance Summary (Measured & Estimated)
-*Measured baseline vs v1.0.1 on Ryzen 9 5900X + RX 6800 XT (1080p `series-s`, RT ON, FSR Quality, FG OFF): **17.78 → 26.6–28.7 FPS (+49% to +61%)**, p99 down to ~43–46 ms, hitches down from 20+ to 10–14.*
+*Measured on Ryzen 9 5900X + RX 6800 XT (`vice-city-downtown-1`, RT ON, FSR Quality, FG OFF):*
+- **1080p `series-s`** (`1280×720 → 1920×1080`): **`17.78 → 26.6–28.7 FPS` (+49% to +61%)**, p99 down to ~43–46 ms, hitches down from 20+ to 10–14 (`CPU is the limit`, GPU 78–84%, VRAM 6.5–6.7 GB).
+- **PortWatch Lab standard — 4K `series-x`** (`2560×1440 → 3840×2160`): **`24.07 FPS`**, p50 `40.75 ms`, p95 `52.33 ms`, p99 `59.76 ms` (`GPU is the limit`, GPU 92–96%, VRAM 10.1 GB).
 
 | Setup | Estimated Gain vs v1.0.0 | Main Drivers |
 |---|---|---|
@@ -23,6 +26,9 @@ Major CPU, scheduler, memory-path, and descriptor-table optimization update over
 | **Single-CCD Ryzen / Intel monolithic (5800X3D/7800X3D/9800X3D, i5/i7/i9)** | **+15% to +30% (est.)** | `LPT=all`, `SKIP_YIELD`, `LARP_CARRIERS`, RT gather & `0x227a320` opts, `Source::CachedOwn`, `probe_or_find`, deferred FSR |
 | **AMD RDNA 2 / 3 / 4 (RX 6000–9000)** | **+20% to +55% incl. CPU (est.)** | Skipped NVIDIA cache scan, ReBAR direct WC writes, copy-queue tiles, deferred FSR dispatches, CPU wins above |
 | **NVIDIA RTX (30/40/50 series)** | **+15% to +45% incl. CPU (est.)** | ReBAR direct writes, `LARP_CARRIERS`, RT shadow span cache, subrender LPT/splits, descriptor table wins |
+
+### Known Issues
+- **#1** (`https://github.com/corazzione/Alesska/issues/1`): investigating sparse white speckle pixels in deep night shadows seen on v1.0.1 DWM/overlay captures (stronger on `series-s`, lighter on `series-x`; not present in pre-overlay `LARP_CAPTURE` PNGs of the same tree on thin-LTO).
 
 ## 1.0.0 — 2026-12-24
 
