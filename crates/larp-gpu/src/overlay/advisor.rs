@@ -506,6 +506,10 @@ impl Config {
     }
 
     fn estimate_mib(&self, budget: u64, arch: &str) -> i64 {
+        self.estimate_mib_with_vendor(budget, arch, crate::cardmem::observed_vendor())
+    }
+
+    fn estimate_mib_with_vendor(&self, budget: u64, arch: &str, observed_vendor: Option<u32>) -> i64 {
         let mut s = self.settings.clone();
         s.console = if self.console == Console::SeriesX { "series-x" } else { "series-s" }.into();
         s.resolution = format!("{}x{}", self.output.0, self.output.1);
@@ -517,7 +521,7 @@ impl Config {
         s.neural_rendering = if self.neural { "on" } else { "off" }.into();
         s.frame_generation = format!("{}x", self.fg);
         s.frame_warp = if self.warp { "on" } else { "off" }.into();
-        let uncompacted = crate::vendor::vram_model_uncompacted_pool(arch, crate::cardmem::observed_vendor());
+        let uncompacted = crate::vendor::vram_model_uncompacted_pool(arch, observed_vendor);
         let model = vram::model();
         let budget = model.budget(0, (budget >> 20) as i64, s.card_budget);
         let adapter = vram::Adapter {
@@ -534,7 +538,15 @@ impl Config {
     }
 
     fn fit(&self, budget: u64, arch: &str) -> &'static str {
-        vram::model().verdict(self.estimate_mib(budget, arch), (budget >> 20) as i64, self.heavy_preset(arch))
+        self.fit_with_vendor(budget, arch, crate::cardmem::observed_vendor())
+    }
+
+    fn fit_with_vendor(&self, budget: u64, arch: &str, observed_vendor: Option<u32>) -> &'static str {
+        vram::model().verdict(
+            self.estimate_mib_with_vendor(budget, arch, observed_vendor),
+            (budget >> 20) as i64,
+            self.heavy_preset(arch),
+        )
     }
 
     fn heavy_preset(&self, arch: &str) -> bool {
@@ -1243,20 +1255,20 @@ mod tests {
             ..Default::default()
         };
         let budget = 6900 << 20;
-        assert_eq!(cfg.estimate_mib(budget, "ampere"), 5650);
+        assert_eq!(cfg.estimate_mib_with_vendor(budget, "ampere", None), 5650);
         cfg.rr = true;
         cfg.fg = 2;
         cfg.settings.dlss_int8 = "m-perf".into();
-        assert_eq!(cfg.estimate_mib(budget, "ampere"), 6220);
-        assert_eq!(cfg.fit(budget, "ampere"), "fits");
+        assert_eq!(cfg.estimate_mib_with_vendor(budget, "ampere", None), 6220);
+        assert_eq!(cfg.fit_with_vendor(budget, "ampere", None), "fits");
         cfg.output = (2560, 1440);
         cfg.settings.upscaler_mode = "performance".into();
-        assert_eq!(cfg.fit(budget, "ampere"), "tight");
+        assert_eq!(cfg.fit_with_vendor(budget, "ampere", None), "tight");
         cfg.console = Console::SeriesX;
         cfg.settings.upscaler_mode = "quality".into();
-        assert_eq!(cfg.fit(budget, "ampere"), "over");
+        assert_eq!(cfg.fit_with_vendor(budget, "ampere", None), "over");
         cfg.settings.pro_detail = true;
-        assert_eq!(cfg.fit(10814 << 20, "ada"), "fits");
+        assert_eq!(cfg.fit_with_vendor(10814 << 20, "ada", None), "fits");
     }
 
     #[test]

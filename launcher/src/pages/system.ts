@@ -529,22 +529,34 @@ async function applyAllSetupFixes(): Promise<void> {
   setNotice(reboot ? t('Recommended fixes applied. Restart Windows so the pagefile / GPU scheduling changes take effect.') : t('Recommended fixes applied.'))
 }
 
-function renderHardware(): string {
+function hardwareFacts(): [string, string][] {
   const hw = state.hardware
   const unknown = state.hardwarePending ? t('Detecting…') : t('Not reported')
   const driver = state.setupChecks.find(check => check.id === 'driver')
-  // Older backends expose only the NVIDIA setup check with its recommendation.
   const version = hw?.driverVersion || driver?.detail.match(/^Version (\d+(?:\.\d+)*)\.(?: |$)/)?.[1]
-  const facts = [
+  const threads = hw?.logicalCores ? t('{0} threads', hw.logicalCores) : ''
+  const memory = hw?.memoryBytes ? t('{0} GB', Math.round(hw.memoryBytes / 2 ** 30)) : ''
+  return [
+    [t('CPU'), [hw?.cpuName, threads].filter(Boolean).join(' · ') || unknown],
     [t('Graphics'), compactGpuName(hw?.gpu)],
     [t('VRAM'), hw?.vramBytes ? t('{0} GB', Math.round(hw.vramBytes / 2 ** 30)) : unknown],
+    [t('Memory'), [memory, hw?.memorySpeedMts ? `${hw.memorySpeedMts} MT/s` : '', hw?.memoryLayout].filter(Boolean).join(' · ') || unknown],
     [t('Driver'), version || (driver?.detail ? backendText(driver.detail) : state.setupLoading ? t('Checking…') : t('Not reported'))],
-    [t('CPU'), hw?.logicalCores ? t('{0} threads', hw.logicalCores) : unknown],
     [t('OS'), hw?.os || unknown],
   ]
-  return `<dl class="system-hardware">${facts.map(([label, value]) =>
-    `<div><dt>${esc(label)}</dt><dd><bdi>${esc(value)}</bdi></dd></div>`).join('')}</dl>`
 }
+
+function renderHardware(): string {
+  return `<section class="system-profile" aria-labelledby="system-profile-title">
+    <div class="system-profile-head"><div><span class="system-profile-kicker">${tx('System')}</span>
+      <h2 id="system-profile-title">${tx('Hardware profile')}</h2></div>
+      <button type="button" class="btn sm" data-action="setup-copy-profile"${state.hardware ? '' : ' disabled'}>${icons.copy}<span>${tx('Copy profile')}</span></button>
+    </div>
+    <dl class="system-hardware">${hardwareFacts().map(([label, value]) =>
+      `<div><dt>${esc(label)}</dt><dd><bdi>${esc(value)}</bdi></dd></div>`).join('')}</dl>
+  </section>`
+}
+
 
 function renderSetupRow(check: SetupCheck): string {
   const dot = check.status === 'ok' ? 'ok' : check.status === 'info' ? 'hollow' : 'warn'
@@ -644,6 +656,12 @@ const systemPage: Page = {
 async function runSetupAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
   if (state.setupBusy || state.updateInstalling || state.runtimeBusy || state.starting) return
   switch (name) {
+    case 'setup-copy-profile':
+      if (state.hardware) {
+        await navigator.clipboard.writeText(hardwareFacts().map(([label, value]) => `${label}: ${value.replace(/[\u0000-\u001f\u007f]/g, ' ')}`).join('\n'))
+        setNotice(t('Hardware profile copied.'))
+      }
+      break
     case 'setup-recheck':
       if (state.setupLoading || state.runtimeLoading || state.runtimeBusy) return
       for (const check of state.setupChecks) delete state.setupResults[check.id]

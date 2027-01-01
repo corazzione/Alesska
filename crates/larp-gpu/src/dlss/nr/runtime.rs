@@ -308,7 +308,21 @@ fn local_copy(dir: &Path) -> Result<Option<LocalCopy>, &'static str> {
     let Some(model) = open_pinned_model(&path, &parents)? else {
         return Ok(None);
     };
-    if !same_location(&path, &resolved_path(&model)?) {
+    // Compare the opened model with the directory handle we pinned above.
+    // GetFinalPathNameByHandleW expands 8.3 names, so comparing its result
+    // directly with the caller's path would reject valid paths such as the
+    // Windows TEMP directory under a short user-profile name.
+    let parent = parents.last().ok_or(UNVERIFIED)?;
+    let resolved_parent = resolved_path(parent)?;
+    let resolved_model = resolved_path(&model)?;
+    let Some(model_parent) = resolved_model.parent() else {
+        return Err(UNVERIFIED);
+    };
+    let expected_name = path.file_name().ok_or(UNVERIFIED)?;
+    let actual_name = resolved_model.file_name().ok_or(UNVERIFIED)?;
+    if !same_location(model_parent, &resolved_parent)
+        || actual_name.to_ascii_lowercase() != expected_name.to_ascii_lowercase()
+    {
         return Err(NOT_LOCAL);
     }
     Ok(Some(LocalCopy {

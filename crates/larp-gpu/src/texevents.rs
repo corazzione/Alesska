@@ -2208,6 +2208,18 @@ impl Queue {
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+/// Lock-free mirror of whether `QUEUE` holds pending uploads/mirrors/unbinds/changed_mips.
+static QUEUE_HAS_WORK: AtomicBool = AtomicBool::new(false);
+/// Lock-free mirror of whether `OBJECT_UPLOADS` is non-empty.
+static OBJECTS_HAS_WORK: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn sync_queue_flags(q: &Queue) {
+    QUEUE_HAS_WORK.store(
+        !q.uploads.is_empty() || !q.mirrors.is_empty() || !q.unbind.is_empty() || !q.changed_mips.is_empty(),
+        std::sync::atomic::Ordering::Release,
+    );
+}
 
 /// Spare arenas kept at most ([`Queue::spares`]): each holds 32 MiB of a
 /// heap of upload memory.
@@ -2304,6 +2316,7 @@ fn upload_then_with<R>(
                 // Do not immediately repeat a refused allocation on the worker.
                 let ahead = shared && !failed && q.make_ahead();
                 let r = then(q, cut);
+                sync_queue_flags(q);
                 drop(g);
                 drop(gone);
                 if ahead {
@@ -2369,6 +2382,7 @@ fn upload_then_with<R>(
     }
     let (cut, spare) = q.cut(len, made).ok()?;
     let r = then(q, cut);
+    sync_queue_flags(q);
     drop(g);
     drop(spare);
     Some(r)
@@ -2414,7 +2428,10 @@ fn make_ahead() {
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Queue::default))
+    let q = g.get_or_insert_with(Queue::default);
+    let r = f(q);
+    sync_queue_flags(q);
+    r
 }
 
 /// One event at a time: its registry decision, host texture and upload.
@@ -5096,7 +5113,11 @@ fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            lock(&OBJECT_UPLOADS).push(ObjectUpload { host: host.clone(), buffer, copies });
+            {
+                let mut objs = lock(&OBJECT_UPLOADS);
+                objs.push(ObjectUpload { host: host.clone(), buffer, copies });
+                OBJECTS_HAS_WORK.store(true, std::sync::atomic::Ordering::Release);
+            }
             fed.push((resource, host));
         }
     });
@@ -5336,7 +5357,12 @@ static OBJECT_UPLOADS: Mutex<Vec<ObjectUpload>> = Mutex::new(Vec::new());
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    std::mem::take(&mut *lock(&OBJECT_UPLOADS))
+    if !OBJECTS_HAS_WORK.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut objs = lock(&OBJECT_UPLOADS);
+    OBJECTS_HAS_WORK.store(false, std::sync::atomic::Ordering::Release);
+    std::mem::take(&mut *objs)
 }
 
 /// An upload a drain records.
@@ -5451,6 +5477,9 @@ pub(crate) fn take() -> Option<Drained> {
     // the texture thread has not reached, and waits for the one it is in.
     if filled_on() {
         filled_watch();
+    }
+    if !QUEUE_HAS_WORK.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
     }
     let (pending, mut mirrors, unbind, changed_mips) = loop {
         let taken = with_queue(|q| {

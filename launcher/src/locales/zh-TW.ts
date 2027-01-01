@@ -1,6 +1,9 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Hardware profile": "硬體配置",
+  "Copy profile": "複製配置",
+  "Hardware profile copied.": "已複製硬體配置。",
   "Simple": "簡潔",
   "Settings menu key": "設定選單按鍵",
   "First-person key": "第一人稱按鍵",

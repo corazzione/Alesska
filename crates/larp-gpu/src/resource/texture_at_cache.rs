@@ -13,10 +13,14 @@ use super::{Placed, This};
 use crate::host::FastMap;
 
 fn requested(raw: Option<&str>) -> bool {
-    raw.is_some_and(|raw| {
-        let s = raw.trim();
-        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
-    })
+    match raw.map(str::trim) {
+        None => true,
+        Some(s) => !(s.is_empty()
+            || s == "0"
+            || s.eq_ignore_ascii_case("off")
+            || s.eq_ignore_ascii_case("false")
+            || s.eq_ignore_ascii_case("no")),
+    }
 }
 
 fn enabled() -> bool {
@@ -91,15 +95,9 @@ mod tests {
     use crate::resource::placed_desc_key;
 
     #[test]
-    fn explicit_opt_in_only() {
-        for off in [
-            None,
-            Some(""),
-            Some("off"),
-            Some("0"),
-            Some("false"),
-            Some("typo"),
-        ] {
+    fn default_on_with_explicit_disable() {
+        assert!(requested(None));
+        for off in [Some(""), Some("off"), Some("0"), Some("false"), Some("no")] {
             assert!(!requested(off));
         }
         for on in [" 1 ", "ON", "True"] {

@@ -1,4 +1,7 @@
 export default {
+  "Hardware profile": "Perfil de hardware",
+  "Copy profile": "Copiar perfil",
+  "Hardware profile copied.": "Perfil de hardware copiado.",
   "Simple": "Simples",
   "Settings menu key": "Tecla de configurações",
   "First-person key": "Tecla de primeira pessoa",

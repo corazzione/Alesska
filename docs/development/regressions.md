@@ -8,11 +8,15 @@ node scripts/regressions.mjs --list --json
 node scripts/regressions.mjs --run --json crates/larp-shader/src/emit/buffer_tests.rs
 ```
 
-The [lookup](../../scripts/regressions.mjs) prints each matching failure once, its source and test files, a scoped Cargo command and the remaining checks. It accepts either slash style and matches exact filenames, including test files. Lookup and --list never invoke Cargo or write outcomes. A missing match says nothing about risk. Follow the [testing guide](testing.md) for broader coverage.
+The [lookup](../../scripts/regressions.mjs) prints each matching failure once, its source and test files, a scoped Cargo command and the remaining checks. It accepts either slash style and matches exact filenames, including test files. Lookup and `--list` never invoke Cargo or write outcomes. A missing match says nothing about risk. Follow the [testing guide](testing.md) for broader coverage.
 
-Execution groups discovery by crate and target. Require exactly one matching libtest line and a named exact pass with one passed, zero failed and zero ignored. Exit 1 indicates a failed command, invalid transcript or empty selection. Exit 2 means executable checks passed with hardware or DXIL validation still unverified. Exit 0 requires all selected checks verified. This CLI runs no hardware sessions. Set LARP_DXIL to the release validator DLL for smoke checks. Without it the Rust fixture can skip validation.
+Execution groups discovery by crate and target. Require exactly one matching libtest line and a named exact pass with one passed, zero failed and zero ignored. Exit 1 indicates a failed command, invalid transcript or empty selection. Exit 2 means executable checks passed with hardware or DXIL validation still unverified. Exit 0 requires all selected checks verified. This CLI runs no hardware sessions. Set `LARP_DXIL` to the release validator DLL for smoke checks. Without it the Rust fixture can skip validation.
 
-Build larp with the release DXC first or point VODKA_SHADER_REPLACE_DIR at the extracted package's shader-replace directory. The v072_cache_compat integration target checks format, key and replacement pins. The key integration target plus vendor, shader_cache and pipeline blob unit tests cover manifest parsing, policy parity, source fallback, digest keys and disk reuse accounting. Record actual profile hits and fallback separately. See [engineering lessons](../engineering/lessons.md).
+Build `alesska` with the release DXC first or point `VODKA_SHADER_REPLACE_DIR` *(legacy env var name still read by compat tests)* at the extracted package's `shader-replace` directory. The `v072_cache_compat` integration target checks format, key and replacement pins. The key integration target plus vendor, shader_cache and pipeline blob unit tests cover manifest parsing, policy parity, source fallback, digest keys and disk reuse accounting. Record actual profile hits and fallback separately. See [engineering lessons](../engineering/lessons.md).
+
+## Known pre-existing test issue
+
+- `apps/larp/tests/shader_output.rs` (lines 33, 81) still references `env!("CARGO_BIN_EXE_vodka")`, so `cargo test -p larp` fails to compile that integration test target. Until updated to `CARGO_BIN_EXE_alesska`, scope unit tests with `--bin alesska` (see [testing](testing.md)).
 
 ## What failed
 
@@ -25,6 +29,11 @@ Build larp with the release DXC first or point VODKA_SHADER_REPLACE_DIR at the e
 | [Cache folders with missing components](../../crates/larp-core/src/policy.rs) | Follow `..` across missing directories and distinguish destinations inside and outside a marked source tree. |
 | [Driving prompt and handbrake conflict](../../crates/larp-hle/src/modules/gameinput/mnk.rs) (#920) | Check both the displayed key mapping and the buttons emitted for each default chord. |
 | [Crash reported after a live reflection change](../../crates/larp-hle/src/settings/menu.rs) (#931) | Verify that **F10 → Advanced → Water and reflections** saves **Reflections** for the next start and leaves the current value alone. |
+| [AMD `PipelineWait` deadlock / `0xcfffffff` exit (v1.0.0)](../../crates/larp-gpu/src/pipeline/make.rs) | `claim_direct_transitions_and_balances_waiting` verifies direct pipeline-claim transitions and waiting-queue balance; paired with `driver_cache_default_is_nvidia_only` in [drivercache.rs](../../crates/larp-gpu/src/drivercache.rs). See [ENG-0010](../engineering/lessons.md). |
+| [`v1.0.0` updater HTTP 404 on `git.gtahub.pk`](../../launcher/src-tauri/src/updater.rs) | `RELEASE_HOST` must match Forgejo's canonical host (`git.gtahub.st`), and `updater.rs` / `history.rs` reject unallowlisted hosts. Note: GitHub mirror fallback is not implemented yet ([ENG-0010](../engineering/lessons.md)). |
+| [`queue_put` yield stub argument forwarding](../../apps/larp/src/queue_put.rs) | `the_stub_passes_the_counter_and_both_places` verifies the inline fast-path stub forwards counter and WaitOnAddress slots accurately ([ENG-0008](../engineering/lessons.md)). |
+| [Subrender makespan tail ordering](../../apps/larp/src/subrender.rs) | `pack_tail_orders_by_end_offset_under_max` guards `PHASE_TAIL_PROF` top-N ordering under max duration. |
+| [Premature `FrameSet` eviction in descriptor `Mine`](../../crates/larp-gpu/src/descriptor/stage.rs) | `mine_retains_prev_set_for_two_frames_then_drops_on_prune` verifies two-frame retention in `Mine::prev_sets` before pruning. |
 
 When running a printed command, confirm that **one test ran and passed**. A stale exact filter can exit successfully with zero tests. For graphics, check [shader preparation and warm reuse](shader-cache.md) and [matched frames and motion](performance.md#visual-regression-checks) on the affected hardware. For controls and settings, repeat the real interaction in the game.
 

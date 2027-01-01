@@ -35,6 +35,91 @@ pub struct Hardware {
     pub(crate) memory_modules: Vec<crate::memory::MemoryModule>,
 }
 
+/// Public setup details for the launcher. No machine identifiers are collected.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HardwareProfile {
+    #[serde(flatten)]
+    hardware: Hardware,
+    cpu_name: Option<String>,
+    memory_bytes: Option<u64>,
+    memory_speed_mts: Option<u32>,
+    memory_layout: Option<String>,
+}
+
+fn brand_from_bytes(bytes: &[u8]) -> Option<String> {
+    let text: String = bytes
+        .iter()
+        .take(48)
+        .copied()
+        .take_while(|b| *b != 0)
+        .map(|b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                char::from(b)
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+pub(crate) fn cpu_name() -> Option<String> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::__cpuid;
+        // CPUID is available on x86-64. Check the extended leaf range first.
+        if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(48);
+        for leaf in 0x8000_0002..=0x8000_0004 {
+            let r = __cpuid(leaf);
+            for word in [r.eax, r.ebx, r.ecx, r.edx] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        brand_from_bytes(&bytes)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        None
+    }
+}
+
+pub(crate) fn profile(hardware: Hardware) -> HardwareProfile {
+    let modules = &hardware.memory_modules;
+    let bytes = modules
+        .iter()
+        .fold(0u64, |n, m| n.saturating_add(m.capacity_bytes));
+    let speed = modules
+        .first()
+        .map(|m| m.speed_mts)
+        .filter(|speed| *speed > 0 && modules.iter().all(|m| m.speed_mts == *speed));
+    let layout = (!modules.is_empty())
+        .then(|| crate::memory::layout_label(&crate::memory::layout(modules)).to_owned());
+    HardwareProfile {
+        cpu_name: cpu_name(),
+        memory_bytes: (bytes > 0).then_some(bytes),
+        memory_speed_mts: speed,
+        memory_layout: layout,
+        hardware,
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::brand_from_bytes;
+
+    #[test]
+    fn brand_is_bounded_and_contains_no_control_characters() {
+        assert_eq!(brand_from_bytes(b"  AMD Ryzen\n9  \0ignored"), Some("AMD Ryzen 9".into()));
+        assert_eq!(brand_from_bytes(b"\0"), None);
+        assert_eq!(brand_from_bytes(&[b'x'; 60]).unwrap().len(), 48);
+    }
+}
+
 /// The display size that Ultrawide fills when Resolution is Auto. Without a
 /// requested size the game reads the display it opens on itself, accepting the
 /// range of `auto_res` in larp-ultrawide's options.rs.

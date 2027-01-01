@@ -353,6 +353,60 @@ fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u3
     amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
 }
 
+// NeonHeron's native float16_t replacement for `f8425d3c03df62a0` (64x64 FP16
+// matrix multiply, 5 dispatches/frame). Its three views are read and written as
+// unsigned halves, matching the translation's half places (`crate::halves`).
+const HALF_PRODUCT: ReplacementKey = (ReplacementHash(0xf842_5d3c_03df_62a0), "compute");
+const HALF_PRODUCT_VIEWS: usize = 3;
+
+/// Whether the host device runs 16-bit shader operations natively
+/// (`Native16BitShaderOpsSupported`), recorded at device creation.
+static NATIVE_HALVES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_native_halves(on: bool) {
+    NATIVE_HALVES.store(on, Relaxed);
+}
+
+static HALF_PRODUCT_PROGRAM: OnceLock<(&'static [u8], &'static str)> = OnceLock::new();
+
+/// Registers the built-in native 16-bit DXIL and `.cbvs` declaration for
+/// [`HALF_PRODUCT`] (`apps/larp/src/half_product.rs`). Call before [`open`].
+pub fn set_half_product(dxil: &'static [u8], cbvs: &'static str) {
+    let _ = HALF_PRODUCT_PROGRAM.set((dxil, cbvs));
+}
+
+/// Whether [`HALF_PRODUCT`] is active: requires native 16-bit shader ops,
+/// the portable 1,000,000-slot view heap (whose null slot is hardcoded),
+/// and `LARP_MAX_HALF_PRODUCT` not set to `0`/`off`/`false`.
+fn half_product_on(native: bool, null: u32) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    native
+        && null == 999_999
+        && *ON.get_or_init(|| {
+            !std::env::var_os("LARP_MAX_HALF_PRODUCT").is_some_and(|v| {
+                v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+            })
+        })
+}
+
+/// Parses and validates the built-in [`HALF_PRODUCT_PROGRAM`] once.
+fn half_product_form() -> Option<File> {
+    let &(bytes, cbvs) = HALF_PRODUCT_PROGRAM.get()?;
+    let path = Path::new("f8425d3c03df62a0.compute.dxil");
+    let parsed = parse_file(path, bytes.to_vec(), true).and_then(|(_, mut file)| {
+        file.cbvs = cbvs_of(cbvs)?;
+        file.validate_sidecars(true)?;
+        Ok(file)
+    });
+    match parsed {
+        Ok(file) => Some(file),
+        Err(why) => {
+            tracing::warn!(%why, "shader replacements: the native 16-bit matrix product is not usable");
+            None
+        }
+    }
+}
+
 /// The bundled pixel programs that read a road's normal maps without the
 /// title's upscaler bias (#4431, #5267), by the digest in their container.
 /// They hold the portable view heap's slots as constants (like most of the
@@ -478,6 +532,8 @@ struct Replacements {
     shadow_od: OnceLock<Option<File>>,
     // Our softer filter for the shadows of lamps, once it is asked for.
     smooth: OnceLock<Option<File>>,
+    // Built-in native 16-bit replacement for `f8425d3c03df62a0`, once qualified.
+    half_product: OnceLock<Option<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -561,7 +617,15 @@ impl Replacements {
     /// All lookups (including untranslated programs) and the warm manifest
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
-        let base = self.files.get(&key)?;
+        let Some(base) = self.files.get(&key) else {
+            if key == HALF_PRODUCT
+                && larp_shader::emit::promote_bindings_enabled()
+                && half_product_on(NATIVE_HALVES.load(Relaxed), larp_shader::emit::view_heap_limit())
+            {
+                return self.half_product.get_or_init(half_product_form).as_ref();
+            }
+            return None;
+        };
         // rr-raw:begin
         // The raw reflections run their own form of this program, made from the title's. Asked
         // here: the folder is read before the settings are.
@@ -570,6 +634,11 @@ impl Replacements {
         }
         // rr-raw:end
         if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
+            return None;
+        }
+        if key == HALF_PRODUCT
+            && !half_product_on(NATIVE_HALVES.load(Relaxed), larp_shader::emit::view_heap_limit())
+        {
             return None;
         }
         if key == FACE_RIG && !face_rig_supported(
@@ -621,8 +690,13 @@ impl Replacements {
         let mut hash = blake3::Hasher::new();
         // A replacement for another adapter must not change even the file
         // count. A missing required sidecar still needs its refusal marker.
-        let mut selected = Vec::with_capacity(self.files.len());
-        for &key in self.files.keys() {
+        let mut selected = Vec::with_capacity(self.files.len() + usize::from(!self.files.contains_key(&HALF_PRODUCT)));
+        for key in self
+            .files
+            .keys()
+            .copied()
+            .chain((!self.files.contains_key(&HALF_PRODUCT)).then_some(HALF_PRODUCT))
+        {
             let file = self.active(key, use_od);
             let guarded = self.needs_sidecar(key, use_od);
             if file.is_some() || guarded {
@@ -966,7 +1040,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         refused,
         "shader replacements: folder read"
     );
-    Ok(Replacements { files, shadow_od: OnceLock::new(), smooth: OnceLock::new() })
+    Ok(Replacements { files, shadow_od: OnceLock::new(), smooth: OnceLock::new(), half_product: OnceLock::new() })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -1530,6 +1604,18 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
+    let half_product = stage == HALF_PRODUCT.1 && ReplacementHash::parse(hash) == Some(HALF_PRODUCT.0);
+    if half_product && host.half_views.len() != HALF_PRODUCT_VIEWS {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            places = ?host.half_views,
+            "shader replacement refused: the translation does not read its three views as unsigned halves; the \
+             translation is used"
+        );
+        return None;
+    }
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -1655,9 +1741,12 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     *host = with;
     host.dxil = file.bytes.clone();
     // The replacement's own code says how it reads its views: no place is
-    // shown an unsigned twin for it (`crate::halves`).
-    host.half_views.clear();
-    host.half_accesses = 0;
+    // shown an unsigned twin for it (`crate::halves`), except for one that
+    // moves unsigned halves as the translation does.
+    if !half_product {
+        host.half_views.clear();
+        host.half_accesses = 0;
+    }
     // And it takes every entry of its tables as a view's slot alone: none
     // is named by its bytes' place for it
     // (`larp_shader::emit::BYTES_IN_HEAP`).
@@ -1982,7 +2071,7 @@ mod tests {
                     }
                     files.insert(*key, file);
                 }
-                Replacements { files, shadow_od: OnceLock::new(), smooth: OnceLock::new() }
+                Replacements { files, shadow_od: OnceLock::new(), smooth: OnceLock::new(), half_product: OnceLock::new() }
             };
             let without = folder(None).identity(false);
             assert_eq!(folder(Some(true)).active(*key, false).is_some(), used);
@@ -2039,7 +2128,7 @@ mod tests {
             }
             files.insert(key, file);
         }
-        assert!(super::FOLDER.set(Ok(Replacements { files, shadow_od: OnceLock::new(), smooth: OnceLock::new() })).is_ok());
+        assert!(super::FOLDER.set(Ok(Replacements { files, shadow_od: OnceLock::new(), smooth: OnceLock::new(), half_product: OnceLock::new() })).is_ok());
         let told = || {
             use larp_shader::emit;
             (emit::view_heap_limit(), emit::view_title_limit(), emit::settings_generation())
@@ -2317,6 +2406,7 @@ mod tests {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
             smooth: OnceLock::new(),
+            half_product: OnceLock::new(),
         };
         let mut portable = folder(1, None);
         let without_face = portable.identity(false);
@@ -2383,8 +2473,9 @@ mod tests {
             files: [(super::RAW_MATERIAL, test_file(7)), (other, test_file(4))].into(),
             shadow_od: OnceLock::new(),
             smooth: OnceLock::new(),
+            half_product: OnceLock::new(),
         };
-        let without = Replacements { files: [(other, test_file(4))].into(), shadow_od: OnceLock::new(), smooth: OnceLock::new() };
+        let without = Replacements { files: [(other, test_file(4))].into(), shadow_od: OnceLock::new(), smooth: OnceLock::new(), half_product: OnceLock::new() };
         assert_eq!(crate::rrraw::requested(), raw);
         assert_eq!(with.active(super::RAW_MATERIAL, false).is_none(), raw);
         assert_eq!(with.active(other, false).unwrap().bytes, [4]);
@@ -2529,6 +2620,7 @@ mod tests {
             files: std::collections::HashMap::from([(promoted_key, promoted_file), (plain_key, plain_file)]),
             shadow_od: OnceLock::new(),
             smooth: OnceLock::new(),
+            half_product: OnceLock::new(),
         };
         // With promotions disabled on this thread, the promoted replacement is cleanly
         // bypassed (`None`, zero refusals) while non-promoted replacements stay active.

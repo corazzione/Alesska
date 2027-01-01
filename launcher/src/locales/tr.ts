@@ -1,4 +1,7 @@
 export default {
+  "Hardware profile": "Donanım profili",
+  "Copy profile": "Profili kopyala",
+  "Hardware profile copied.": "Donanım profili kopyalandı.",
   "Simple": "Basit",
   "Settings menu key": "Ayarlar menüsü tuşu",
   "First-person key": "Birinci şahıs tuşu",

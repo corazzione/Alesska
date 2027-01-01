@@ -238,7 +238,9 @@ fn budget_mb(ram: Option<u64>) -> usize {
     match ram {
         Some(48..) => 768,
         Some(24..) => 512,
-        Some(15..) => 192,
+        // The 15–23 GiB tier showed lower working set with no measured
+        // frame-time regression when decoded blocks were not retained.
+        Some(15..) => 0,
         _ => 0,
     }
 }
@@ -1389,7 +1391,16 @@ pub(super) mod tests {
         assert!(cache.get(&Key { size: 7, ..key(1) }).is_none());
         cache.insert(key(3), Arc::new(vec![0; 9]), 8, &mut Vec::new());
         assert!(cache.get(&key(1)).is_some());
+    }
+
+    #[test]
+    fn default_budget_keeps_the_low_memory_tier_uncached() {
+        assert_eq!(budget_mb(None), 0);
         assert_eq!(budget_mb(Some(8)), 0);
+        assert_eq!(budget_mb(Some(15)), 0);
+        assert_eq!(budget_mb(Some(23)), 0);
+        assert_eq!(budget_mb(Some(24)), 512);
+        assert_eq!(budget_mb(Some(48)), 768);
     }
 
     #[test]

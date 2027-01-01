@@ -384,6 +384,7 @@ pub fn run(
     // SAFETY: the image matches the mapped title and no title threads have started yet.
     unsafe {
         larp_hle::joinwake::install(&hash, image.base(), image.info().size_of_image as usize, None);
+        crate::job_cap::install(&hash, image.base());
     }
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
@@ -441,6 +442,9 @@ pub fn run(
         larp_recomp::tupdate::install(image.base(), img_size);
     }
     crate::title_opt::install(&hash, image.base(), image.info());
+    if larp_game::identify(&hash).is_some() {
+        crate::audio_cmd_ring::start(image.base());
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -460,6 +464,7 @@ pub fn run(
     // A direct entry-point return bypasses the CRT exit hook. Drain before
     // the loader's atexit handler ends the other threads.
     larp_hle::modules::lifecycle::drain_saves();
+    crate::audio_cmd_ring::report("exit");
     larp_gpu::dlss::nr::clean_exit(code);
     if code == 0 {
         crate::evidence::end();

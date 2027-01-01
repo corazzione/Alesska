@@ -1,5 +1,8 @@
 // Bản dịch tiếng Việt của @anlegame cho trình khởi chạy Alesska.
 export default {
+  "Hardware profile": "Hồ sơ phần cứng",
+  "Copy profile": "Sao chép hồ sơ",
+  "Hardware profile copied.": "Đã sao chép hồ sơ phần cứng.",
   "Simple": "Đơn giản",
   "Settings menu key": "Phím mở menu cài đặt",
   "First-person key": "Phím góc nhìn thứ nhất",

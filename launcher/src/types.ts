@@ -202,6 +202,10 @@ export interface GameDisplay {
 }
 
 export interface Hardware {
+  cpuName?: string | null
+  memoryBytes?: number | null
+  memorySpeedMts?: number | null
+  memoryLayout?: string | null
   /** Of the display the game opens on. */
   displayWidth?: number
   displayHeight?: number

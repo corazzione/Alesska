@@ -637,6 +637,7 @@ fn prelude_uploads_on() -> bool {
 
 fn prelude_uploads_setting(value: Option<&str>) -> PreludeUploads {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None => PreludeUploads::All,
         Some("1" | "true" | "on" | "yes") => PreludeUploads::Plain,
         Some("all") => PreludeUploads::All,
         _ => PreludeUploads::Off,
@@ -1522,9 +1523,10 @@ mod prelude_upload_tests {
     }
 
     #[test]
-    fn larp_prelude_uploads_is_opt_in_and_off_keeps_the_copy_queue() {
+    fn larp_prelude_uploads_defaults_all_and_off_keeps_the_copy_queue() {
+        assert_eq!(prelude_uploads_setting(None), ALL);
         for value in [
-            None, Some(""), Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some("no"), Some("2"),
+            Some(""), Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some("no"), Some("2"),
             Some("al"), Some("all1"), Some("everything"),
         ] {
             assert_eq!(prelude_uploads_setting(value), PreludeUploads::Off, "{value:?}");
@@ -1868,18 +1870,22 @@ mod prelude_upload_tests {
     fn all_is_one_where_the_copy_queue_runs_beside_the_graphics_queue() {
         use crate::vendor::{HostPolicy, Vendor};
         let policy = |vendor, device, name, wine| HostPolicy::defaults(vendor, device, name, wine, || None);
-        let nvidia = policy(Vendor::Nvidia, 0x2484, "NVIDIA GeForce RTX 3070", false);
-        let others = [
+        let single_hw_queue = [
+            policy(Vendor::Nvidia, 0x2484, "NVIDIA GeForce RTX 3070", false),
             policy(Vendor::Amd, 0x73df, "AMD Radeon RX 6700 XT", false),
             policy(Vendor::Amd, 0x7550, "AMD Radeon RX 9070 XT", false),
+        ];
+        let others = [
             policy(Vendor::Amd, 0x744c, "AMD Radeon RX 7900 XTX", true),
             policy(Vendor::Nvidia, 0x2484, "NVIDIA GeForce RTX 3070", true),
             policy(Vendor::Intel, 0x56a0, "Intel(R) Arc(TM) A770 Graphics", false),
         ];
-        assert!(!nvidia.copy_queue_parallel);
-        assert_eq!(ALL.on(nvidia.copy_queue_parallel), ALL);
-        for asked in [PreludeUploads::Off, PLAIN] {
-            assert_eq!(asked.on(nvidia.copy_queue_parallel), asked);
+        for host in &single_hw_queue {
+            assert!(!host.copy_queue_parallel, "{:?}", host.vendor);
+            assert_eq!(ALL.on(host.copy_queue_parallel), ALL);
+            for asked in [PreludeUploads::Off, PLAIN] {
+                assert_eq!(asked.on(host.copy_queue_parallel), asked);
+            }
         }
         for other in &others {
             assert!(other.copy_queue_parallel, "{:?}", other.vendor);
@@ -4621,6 +4627,15 @@ fn create(
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
             .then_some(o1.WaveLaneCountMax);
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
+            .is_ok()
+        {
+            let native_16 = o4.Native16BitShaderOpsSupported.as_bool();
+            tracing::info!(native_16, "host device: native 16-bit shader ops");
+            crate::shader_replace::set_native_halves(native_16);
+        }
         // Selection already excludes software adapters. Keep display labels
         // separate from the raw optional policy input, including a raw zero.
         let (umd, driver_source) = if on_wine() {
@@ -9796,6 +9811,34 @@ pub(crate) fn capture_completed(queue: usize) -> u64 {
 
 type AfterSignal = Box<dyn FnOnce(QueueFence) + Send>;
 
+/// Immutable batch of plain `only_held` (`!fed`) host copies shared across all
+/// lists that observe the same `Picks` generation in `run_heap_pass`. Also caches
+/// the subset of `bufobj` objects so `run_heap_pass` can scan open write locks
+/// without rebuilding per-frame spans when only bounds change.
+pub(crate) struct HeldPlainBatch {
+    pub(crate) shadows: Box<[std::sync::Arc<crate::shadow::Shadow>]>,
+    pub(crate) uploaded: Box<[std::sync::Arc<crate::bufobj::Object>]>,
+    keys: FastSet<usize>,
+}
+
+impl HeldPlainBatch {
+    pub(crate) fn from_shadows(shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>) -> std::sync::Arc<Self> {
+        let mut keys = FastSet::with_capacity_and_hasher(shadows.len(), Default::default());
+        let mut uploaded = Vec::new();
+        for shadow in &shadows {
+            keys.insert(std::sync::Arc::as_ptr(shadow) as usize);
+            if let Some(obj) = shadow.uploaded_object() {
+                uploaded.push(obj.clone());
+            }
+        }
+        std::sync::Arc::new(Self {
+            shadows: shadows.into_boxed_slice(),
+            uploaded: uploaded.into_boxed_slice(),
+            keys,
+        })
+    }
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -9822,6 +9865,9 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// Immutable batches of plain `only_held` copies attached by `run_heap_pass`
+    /// with a single `Arc::clone` instead of per-copy map insertion.
+    held_plain_batches: Vec<std::sync::Arc<HeldPlainBatch>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -9921,6 +9967,21 @@ impl DeferredRefreshBatch<'_> {
         }
         let _ = first;
     }
+
+    #[inline]
+    pub(crate) fn hold_plain_batch(&mut self, batch: std::sync::Arc<HeldPlainBatch>) {
+        if batch.shadows.is_empty() {
+            return;
+        }
+        if !self
+            .deferred
+            .held_plain_batches
+            .iter()
+            .any(|existing| std::sync::Arc::ptr_eq(existing, &batch))
+        {
+            self.deferred.held_plain_batches.push(batch);
+        }
+    }
 }
 
 /// The host memory a buffer of `size` bytes of its own takes: the host
@@ -10005,6 +10066,7 @@ impl Deferred {
             kept,
             kept_ids,
             copies_held,
+            held_plain_batches,
             held,
             refreshed,
             textures,
@@ -10032,6 +10094,7 @@ impl Deferred {
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
+        held_plain_batches.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -10729,6 +10792,9 @@ fn card_flights(flights: &[(u64, Option<&Touch>)], waited: u64) -> Option<(u64, 
     for (_, touch) in flights.iter().filter(|f| f.0 > waited) {
         let Some(t) = touch else { return Some((latest, None)) };
         named.extend(t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied());
+        for batch in &t.held_batches {
+            named.extend(batch.keys.iter().copied());
+        }
     }
     Some((latest, Some(named)))
 }
@@ -10846,6 +10912,8 @@ struct Touch {
     /// Copies of memory the GPU owns and buffer objects the lists name
     /// (read or written: not told apart).
     held: FastSet<usize>,
+    /// Shared immutable batches of plain `only_held` copies from `run_heap_pass`.
+    held_batches: Vec<std::sync::Arc<HeldPlainBatch>>,
     /// The host copies the compare in the card's memory reads.
     card: FastSet<usize>,
     /// The host copies read by [`fill_late`] in the preludes.
@@ -10917,6 +10985,11 @@ impl Touch {
                             }
                         }
                     }
+                    for batch in &deferred.held_plain_batches {
+                        if !t.held_batches.iter().any(|existing| Arc::ptr_eq(existing, batch)) {
+                            t.held_batches.push(batch.clone());
+                        }
+                    }
                 });
                 if list.has_dirty(DIRTY_CARD_READS) {
                     session.card_reads(|reads| {
@@ -10958,11 +11031,50 @@ impl Touch {
     /// Whether the submission names host copy `shadow` at all.
     fn names(&self, shadow: usize) -> bool {
         self.held.contains(&shadow)
+            || self.held_batches.iter().any(|b| b.keys.contains(&shadow))
             || self.reads.contains_key(&shadow)
             || self.writes.contains_key(&shadow)
             || self.steps.contains_key(&shadow)
             || self.card.contains(&shadow)
             || self.fills.contains(&shadow)
+    }
+
+    fn batches_hit_non_held(&self, other: &Touch) -> bool {
+        if self.held_batches.is_empty() {
+            return false;
+        }
+        for batch in &self.held_batches {
+            if other.reads.keys().any(|k| batch.keys.contains(k))
+                || other.writes.keys().any(|k| batch.keys.contains(k))
+                || other.steps.keys().any(|k| batch.keys.contains(k))
+                || other.card.iter().any(|k| batch.keys.contains(k))
+                || other.fills.iter().any(|k| batch.keys.contains(k))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn batches_overlap(&self, other: &Touch) -> bool {
+        for ab in &self.held_batches {
+            if ab.keys.is_empty() {
+                continue;
+            }
+            for bb in &other.held_batches {
+                if bb.keys.is_empty() {
+                    continue;
+                }
+                if std::sync::Arc::ptr_eq(ab, bb) {
+                    return true;
+                }
+                let (small, big) = if ab.keys.len() <= bb.keys.len() { (&ab.keys, &bb.keys) } else { (&bb.keys, &ab.keys) };
+                if small.iter().any(|k| big.contains(k)) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -11042,7 +11154,11 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
         s.order = true;
     }
-    s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
+    s.held = a.held.iter().any(|k| b.names(*k))
+        || b.held.iter().any(|k| a.names(*k))
+        || a.batches_overlap(b)
+        || a.batches_hit_non_held(b)
+        || b.batches_hit_non_held(a);
     s
 }
 
@@ -13833,7 +13949,9 @@ impl Host {
         drop(leases);
         let list = match kept {
             Some((_, _, list, held)) => {
-                drop(held);
+                if !held.is_empty() {
+                    release_later(held, 0);
+                }
                 list
             },
             None => self.closed_list(kind)?,
@@ -14898,6 +15016,7 @@ impl Host {
         let t_land = t0.map(|_| std::time::Instant::now());
         let ops = crate::mips::take();
         if ops.is_empty() {
+            crate::mips::recycle(ops);
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
@@ -15191,7 +15310,7 @@ impl Host {
             retire(hold);
         }
         drop(seen);
-        drop(ops);
+        crate::mips::recycle(ops);
         drop(shows);
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
@@ -17851,6 +17970,18 @@ impl Host {
             static SENT_OBJECTS: std::cell::RefCell<FastSet<usize>> =
                 std::cell::RefCell::new(FastSet::default());
         }
+        static OBJ_PROF_ON: OnceLock<bool> = OnceLock::new();
+        let obj_prof = *OBJ_PROF_ON.get_or_init(|| {
+            matches!(
+                std::env::var("LARP_THREAD_PROF").ok().as_deref().map(str::trim),
+                Some("1" | "true" | "on" | "yes")
+            )
+        });
+        let obj_t0 = obj_prof.then(std::time::Instant::now);
+        let mut obj_unique = 0u64;
+        let mut obj_sent = 0u64;
+        let mut obj_bytes = 0u64;
+        let mut obj_max_len = 0usize;
         SENT_OBJECTS.with(|cell| {
             let mut sent_objects = cell.borrow_mut();
             sent_objects.reuse();
@@ -17864,9 +17995,13 @@ impl Host {
                     if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
                         continue;
                     }
+                    obj_unique += 1;
                     crate::bufobj::lock_event(object);
                     if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
                         crate::bufobj::sent_at_submission(object.len as u64);
+                        obj_sent += 1;
+                        obj_bytes += object.len as u64;
+                        obj_max_len = obj_max_len.max(object.len);
                     }
                 }
                 #[cfg(feature = "diagnostics")]
@@ -17875,6 +18010,30 @@ impl Host {
                 }
             }
         });
+        if let Some(t0) = obj_t0 {
+            static OBJ_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+            let us = t0.elapsed().as_micros() as u64;
+            let subs = OBJ_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+            OBJ_STATS[1].fetch_add(us, Ordering::Relaxed);
+            OBJ_STATS[2].fetch_add(obj_unique, Ordering::Relaxed);
+            OBJ_STATS[3].fetch_add(obj_sent, Ordering::Relaxed);
+            OBJ_STATS[4].fetch_add(obj_bytes, Ordering::Relaxed);
+            if subs % 400 == 0 {
+                let sum_us = OBJ_STATS[1].swap(0, Ordering::Relaxed);
+                let sum_u = OBJ_STATS[2].swap(0, Ordering::Relaxed);
+                let sum_s = OBJ_STATS[3].swap(0, Ordering::Relaxed);
+                let sum_b = OBJ_STATS[4].swap(0, Ordering::Relaxed);
+                tracing::info!(
+                    "OPEN_USES_PROF (400subs): total_ms={:.2} per_sub_us={:.1} unique={} sent={} sent_mb={:.2} last_max_kb={}",
+                    sum_us as f64 / 1000.0,
+                    sum_us as f64 / 400.0,
+                    sum_u,
+                    sum_s,
+                    sum_b as f64 / (1024.0 * 1024.0),
+                    obj_max_len / 1024,
+                );
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
         #[cfg(feature = "diagnostics")]
@@ -19947,6 +20106,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.held_plain_batches.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -20857,7 +21017,10 @@ impl HostList {
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let deferred = self.deferred();
+        deferred.copies_held.contains_key(&key)
+            || deferred.held_plain_batches.iter().any(|b| b.keys.contains(&key))
     }
 
     /// Keeps `object` alive until the list is reset.

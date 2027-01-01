@@ -171,6 +171,9 @@ pub(crate) struct Object {
     /// Its copy was made (its first use).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     used: AtomicBool,
+    /// Cached weak link to the object's active `Shadow`, avoiding `BUFFERS`
+    /// RwLock + BTreeMap lookups on every `object_written` flush.
+    shadow: std::sync::Mutex<Option<std::sync::Weak<crate::shadow::Shadow>>>,
     /// The title's frames above the creation.
     #[cfg(feature = "diagnostics")]
     chain: [u64; crate::writers::DEPTH],
@@ -206,11 +209,30 @@ impl Object {
             by_api,
             borrowed,
             used: AtomicBool::new(false),
+            shadow: std::sync::Mutex::new(None),
             #[cfg(feature = "diagnostics")]
             chain: crate::writers::title_chain(),
             #[cfg(feature = "diagnostics")]
             check: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Caches the active `Shadow` materialized for this object.
+    #[inline]
+    pub(crate) fn set_shadow(&self, shadow: &Arc<crate::shadow::Shadow>) {
+        *self.shadow.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(shadow));
+    }
+
+    /// Clears the cached `Shadow` link when this object leaves `BUFFERS`.
+    #[inline]
+    pub(crate) fn clear_shadow(&self) {
+        *self.shadow.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Upgrades the cached `Shadow` if still alive.
+    #[inline]
+    pub(crate) fn cached_shadow(&self) -> Option<Arc<crate::shadow::Shadow>> {
+        self.shadow.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(std::sync::Weak::upgrade)
     }
 
     /// Whether it is in the class still.
@@ -510,11 +532,21 @@ pub(crate) fn destination(at: usize, len: usize) {
 /// Write locks opened on objects so far, counted after the object's own
 /// count ([`opened`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
+/// Number of currently open write locks across all buffer objects.
+/// Incremented before `object.open` and decremented after `object.open`,
+/// so `active_open_locks() == 0` guarantees no object has `lock_open() == true`.
+static ACTIVE_OPEN_LOCKS: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+pub(crate) fn active_open_locks() -> u32 {
+    ACTIVE_OPEN_LOCKS.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// A write lock (any mode but read) was opened on `object` (`tex_lock`
 /// returned true).
 pub(crate) fn lock_opened(object: &Object) {
-    object.open.fetch_add(1, Relaxed);
+    ACTIVE_OPEN_LOCKS.fetch_add(1, std::sync::atomic::Ordering::Release);
+    object.open.fetch_add(1, std::sync::atomic::Ordering::Release);
     OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
     object.events.fetch_add(1, Relaxed);
     add(LOCKS, 1);
@@ -534,7 +566,10 @@ pub(crate) fn opened() -> u64 {
 /// A write lock on `object` closes (`tex_unlock` at entry): whether one
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
-    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    let seen = object.open.fetch_update(std::sync::atomic::Ordering::AcqRel, Relaxed, |n| n.checked_sub(1)).is_ok();
+    if seen {
+        ACTIVE_OPEN_LOCKS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
     object.events.fetch_add(1, Relaxed);
     if !seen {
         add(CLOSES_UNSEEN, 1);

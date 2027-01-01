@@ -1107,7 +1107,7 @@ impl Module {
     /// - The full backward dataflow cone of `dx.op.isSpecialFloat.*` and
     ///   `fcmp ord` / `uno` so `nnan`/`ninf` never eliminates NaN/Inf checks
     ///   in iterative simulations (`ShallowWaterSim`, `PS_InteractionFoam`).
-    fn strict_fp_cone(&self) -> Vec<bool> {
+    pub(super) fn strict_fp_cone(&self) -> Vec<bool> {
         let mut strict = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
         let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {

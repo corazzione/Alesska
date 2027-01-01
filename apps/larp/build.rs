@@ -39,6 +39,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_input_capture_epoch,DATA");
     }
     replacements();
+    half_product();
     build_id();
 }
 
@@ -106,9 +107,15 @@ fn dxc() -> PathBuf {
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
 fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
+    compile_with(dxc, from, to, profile, &[opt])
+}
+
+fn compile_with(dxc: &Path, from: &Path, to: &Path, profile: &str, extra: &[&str]) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021"])
+        .args(extra)
+        .arg("-Qstrip_reflect")
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -118,6 +125,37 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Resu
         return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
     }
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+/// Native 16-bit (`float16_t`, SM 6.2) replacement for `f8425d3c03df62a0`.
+/// Compiled beside `target/shader-replace` and embedded into the binary
+/// (`src/half_product.rs`) so `shader-replace/` stays untouched.
+fn half_product() {
+    let package = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
+    let repo = package.ancestors().nth(2).unwrap();
+    let src = repo.join("shaders").join("half_product").join("f8425d3c03df62a0.compute.hlsl");
+    let out = repo.join("target").join("half-product");
+    println!("cargo:rerun-if-changed={}", src.display());
+    println!("cargo:rerun-if-changed={}", out.display());
+    println!("cargo:rerun-if-env-changed=DXC");
+    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    let guard = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(repo.join("target").join("half-product.lock"))
+        .expect("open half-product build lock");
+    guard.lock().expect("lock half-product shader output");
+    let dxil = out.join("f8425d3c03df62a0.compute.dxil");
+    let fresh = modified(&dxil).is_some_and(|made| Some(made) >= modified(&src));
+    if !fresh {
+        let compiler = dxc();
+        if let Err(e) = compile_with(&compiler, &src, &dxil, "cs_6_6", &["-O3", "-enable-16bit-types"]) {
+            panic!("half-product replacement shader:\n{e}");
+        }
+    }
+    println!("cargo:rustc-env=ALESSKA_HALF_PRODUCT_DIR={}", out.display());
 }
 
 /// The loader checks beside the executable and two directories above it.

@@ -5,7 +5,7 @@ import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 import { t } from '../src/i18n.ts'
 
-const names = ['esc', 'tx', 'renderSetup', 'renderHardware', 'renderSetupRow', 'renderRuntimeRow', 'renderRuntimes',
+const names = ['esc', 'tx', 'renderSetup', 'hardwareFacts', 'renderHardware', 'renderSetupRow', 'renderRuntimeRow', 'renderRuntimes',
   'renderRuntimeBadgeHtml', 'runtimeDot', 'runSetupAction', 'applySetupFix', 'reviewSetupChange', 'applyAllSetupFixes', 'compactGpuName', 'formatBytes', 'larpRootDir',
   'isBulkSetupFix', 'confirmSaveImport', 'confirmUseFolder', 'confirmSaveRestore', 'slotCount', 'saveDate']
 const functions = statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name.text))
@@ -23,7 +23,7 @@ function fixture() {
     setupChecks: [check('ok', 'passed'), check('info', 'note'),
       { ...check('warn', 'driver'), detail: 'Version 550.12. Older than 555.55: update.', fix: 'Update' },
       { ...check('bad', 'problem'), admin: true, reboot: true, fix: 'Fix' }],
-    setupResults: {}, icons: { search: '<i-search>', revert: '<i-revert>', refresh: '<i-refresh>' }, backendText: String, getLanguage: () => 'en',
+    setupResults: {}, icons: { copy: '<i-copy>', search: '<i-search>', revert: '<i-revert>', refresh: '<i-refresh>' }, backendText: String, getLanguage: () => 'en',
     renderSetupGuide: check => check.guide ? `<details class="setup-guide" data-guide="${check.guide}"></details>` : '',
     t,
     selectedRuntimes: () => ({ recommended: packages.slice(0, 1), optional: packages.slice(1), verified: 1, pending: [] }),
@@ -38,7 +38,7 @@ test('System puts failures first, keeps info visible and collapses only successf
   const s = fixture()
   const html = s.renderSetup()
   assert.match(html, /problem<[^]*Admin<[^]*Restart<[^]*data-fix="problem"[^]*driver<[^]*note<[^]*<details id="passed-checks">[^]*1 check passed[^]*>passed</)
-  assert.match(html, /Example GPU[^]*8 GB[^]*550\.12[^]*12 threads[^]*Example OS/)
+  assert.match(html, /12 threads[^]*Example GPU[^]*8 GB[^]*550\.12[^]*Example OS/)
   assert.doesNotMatch(s.renderHardware(), /555\.55/)
   s.hardware = undefined
   s.setupChecks = []
@@ -212,4 +212,16 @@ test('PC fixes wait for automatic install cleanup only when taking the installat
   }
   await s.reviewSetupChange('pagefile', false)
   assert.deepEqual(calls, ['pc_setup_preview pagefile', 'pc_setup_apply pagefile'])
+})
+
+test('Hardware profile shows and escapes reported components and tolerates missing fields', () => {
+  const s = fixture()
+  Object.assign(s.hardware, { cpuName: 'Ryzen <CPU>', memoryBytes: 32 * 2 ** 30, memorySpeedMts: 6000, memoryLayout: 'Dual channel' })
+  const html = s.renderHardware()
+  assert.match(html, /Hardware profile/)
+  assert.match(html, /Ryzen &lt;CPU&gt;/)
+  assert.match(html, /32 GB[^]*6000 MT\/s[^]*Dual channel/)
+  assert.match(html, /data-action="setup-copy-profile"/)
+  s.hardware = undefined
+  assert.match(s.renderHardware(), /data-action="setup-copy-profile" disabled/)
 })

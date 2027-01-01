@@ -1,5 +1,8 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Hardware profile": "硬件配置",
+  "Copy profile": "复制配置",
+  "Hardware profile copied.": "已复制硬件配置。",
   "Simple": "简洁",
   "Settings menu key": "设置菜单按键",
   "First-person key": "第一人称按键",

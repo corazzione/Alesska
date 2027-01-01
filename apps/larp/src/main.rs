@@ -4,14 +4,17 @@
 //! the user's cache directory (outside the repository).
 
 mod agility;
+mod audio_cmd_ring;
 mod batch_contexts;
 mod census;
 mod copyback;
 mod evidence;
 mod first_person_fov;
+mod half_product;
 mod heap_events;
 mod hooks;
 mod inspect;
+mod job_cap;
 mod mips;
 mod mods;
 mod pieces;
@@ -312,6 +315,7 @@ fn main() -> Result<()> {
         .is_ok_and(|cli| cli.command.starts_title())
         .then(larp_hle::modules::xmem::reserve_low4g_cushion);
     larp_gpu::overlay::set_version(env!("CARGO_PKG_VERSION"));
+    half_product::register();
     larp_core::logging::init();
     struct LogFlushGuard;
     impl Drop for LogFlushGuard {

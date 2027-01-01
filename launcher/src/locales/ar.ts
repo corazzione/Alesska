@@ -1,4 +1,7 @@
 export default {
+  "Hardware profile": "ملف الأجهزة",
+  "Copy profile": "نسخ الملف",
+  "Hardware profile copied.": "تم نسخ ملف الأجهزة.",
   "Simple": "بسيط",
   "Settings menu key": "مفتاح قائمة الإعدادات",
   "First-person key": "مفتاح منظور الشخص الأول",

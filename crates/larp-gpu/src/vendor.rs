@@ -278,7 +278,7 @@ impl HostPolicy {
             radeon_descriptor_holds: amd,
             cbv_stride_word: amd,
             tiles_after_copies: new_tiles_after_copies(amd, setting("LARP_TILES_AFTER_COPIES").as_deref()),
-            copy_queue_parallel: copy_queue_parallel(native_nvidia, setting("LARP_COPY_QUEUE_PARALLEL").as_deref()),
+            copy_queue_parallel: copy_queue_parallel(native_nvidia || (amd && !wine), setting("LARP_COPY_QUEUE_PARALLEL").as_deref()),
             tiled_alias_allowed,
             whole_buffers: setting("LARP_WINE_NO_SPARSE").map_or(nvidia_wine, |v| v.trim() != "0"),
             limit_pager_budget: nvidia_wine,
@@ -561,13 +561,14 @@ fn new_tiles_after_copies(amd: bool, setting: Option<&str>) -> bool {
     }
 }
 
-/// [`HostPolicy::copy_queue_parallel`]: measured false on native NVIDIA
-/// alone, so every other adapter keeps the copy queue as it was.
-fn copy_queue_parallel(native_nvidia: bool, setting: Option<&str>) -> bool {
+/// [`HostPolicy::copy_queue_parallel`]: measured false on native Windows
+/// NVIDIA and AMD (both see cross-queue copy stalls when copy lists run on
+/// the separate copy queue); Wine and unmeasured adapters keep it true.
+fn copy_queue_parallel(one_hw_queue: bool, setting: Option<&str>) -> bool {
     match setting.map(str::trim) {
         Some("0") => false,
         Some("1") => true,
-        _ => !native_nvidia,
+        _ => !one_hw_queue,
     }
 }
 
@@ -998,8 +999,8 @@ mod tests {
                 assert_eq!(p.tiled_alias_allowed, !wine && !amd);
                 assert_eq!(p.sampler_priming, if nv && !wine { SamplerPriming::NativeRoots } else { SamplerPriming::Disabled });
                 assert_eq!(p.adaptive_driver_cache, nv && !wine);
-                // AMD, Wine and unknown adapters keep the copy queue.
-                assert_eq!(p.copy_queue_parallel, !(nv && !wine));
+                // Wine and unknown adapters keep the copy queue; native NVIDIA and AMD share one queue.
+                assert_eq!(p.copy_queue_parallel, !((nv || amd) && !wine));
                 assert!(!p.shadow_od);
                 for flag in [
                     p.bvh_fences,

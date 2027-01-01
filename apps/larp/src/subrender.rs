@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn lpt_mode_and_hoist_dep_parsing_defaults_and_opt_out() {
-        assert_eq!(parse_lpt_mode(None), LptMode::All);
+        assert_eq!(parse_lpt_mode(None), LptMode::TopN(4));
         assert_eq!(parse_lpt_mode(Some("dynamic")), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("dyn")), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("auto")), LptMode::Dynamic);
@@ -383,6 +383,12 @@ mod tests {
         assert_eq!(parse_hoist_dep_mode(Some("ready")), (true, 128, "ready"));
         assert_eq!(parse_hoist_dep_mode(Some("off")), (false, 128, "off"));
         assert_eq!(parse_hoist_dep_mode(Some("0")), (false, 128, "off"));
+
+        assert!(!parse_fast_pop(None));
+        assert!(!parse_fast_pop(Some("off")));
+        assert!(!parse_fast_pop(Some("0")));
+        assert!(parse_fast_pop(Some("1")));
+        assert!(parse_fast_pop(Some("TRUE")));
     }
 
     #[test]
@@ -3020,6 +3026,30 @@ static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 /// arrays marked so become copies of the build's last one (which no thread
 /// has had for its own yet), their wait semaphores are made, and the
 /// setters start to run for them too.
+#[cfg(windows)]
+fn current_thread_cpu_100ns() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+
+    let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    // SAFETY: GetCurrentThread returns a pseudo-handle valid for this call;
+    // each output pointer addresses an initialized FILETIME value.
+    let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut creation, &mut exit, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    let filetime = |value: FILETIME| ((value.dwHighDateTime as u64) << 32) | value.dwLowDateTime as u64;
+    Some(filetime(kernel).saturating_add(filetime(user)))
+}
+
+#[cfg(not(windows))]
+fn current_thread_cpu_100ns() -> Option<u64> {
+    None
+}
+
 extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {
@@ -3075,30 +3105,92 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     P78_SPLIT_ACTIVE_THIS_FRAME.store(p78_split, Ordering::Release);
     let before = LATE_PRODUCER_BIASES.get();
     let prof_t0 = lighting_prof_enabled().then(std::time::Instant::now);
+    let thread_cpu_start_100ns = prof_t0.and_then(|_| current_thread_cpu_100ns());
     if prof_t0.is_some() {
         FRAME_LAST_PACKED.store(0, Ordering::Relaxed);
-        RUN_START_US.store(light_prof_now_us(), Ordering::Release);
+        FRAME_LAST_WRAPPER_PACKED.store(0, Ordering::Relaxed);
+        let now_us = light_prof_now_us();
+        RUN_START_US.store(now_us, Ordering::Release);
+        let wait_end = BW_LAST_WAIT_END_US.swap(0, Ordering::Relaxed);
+        if wait_end != 0 {
+            BW_BEGIN_FRAME_US.fetch_add(now_us.saturating_sub(wait_end), Ordering::Relaxed);
+        }
+        if (run == 600 || run == 1200) && list != 0 && base != 0 {
+            // SAFETY: Render thread at entry of `run_phases(list)`.
+            unsafe {
+                let entries = (list + 0x50) as *const usize;
+                let read_idx = *((list + 0x454) as *const u32) as usize;
+                let count = (*((list + 0x458) as *const u32) as usize).min(128);
+                let flags = *((list + 0x530) as *const usize);
+                let mut desc = Vec::with_capacity(count);
+                for j in 0..count {
+                    let phase = entries.add((read_idx + 1 + j) % 128).read();
+                    if phase == 0 {
+                        continue;
+                    }
+                    let dep_sem = (phase as *const usize).read();
+                    let fn_ptr = ((phase + 0x08) as *const usize).read();
+                    let pid = ((phase + 0x1C) as *const u32).read();
+                    let serial = flags != 0 && *((flags + (pid as usize) * 4) as *const u32) == 0x8000_0000;
+                    let dep_str = if dep_sem == 0 {
+                        String::new()
+                    } else {
+                        let v = (*(dep_sem as *const AtomicI32)).load(Ordering::Acquire);
+                        format!(" dep={dep_sem:#x}({v})")
+                    };
+                    let tag = if serial { "SER" } else { "PAR" };
+                    desc.push(format!("{j}:{tag}:p{pid}(+0x{:x}){dep_str}", fn_ptr.wrapping_sub(base)));
+                }
+                tracing::info!("RUN_PHASES_LIST (run={run} count={count}): [{}]", desc.join(" "));
+            }
+        }
     }
     let result = original(list, b, c, d);
+    let thread_cpu_end_100ns = thread_cpu_start_100ns.and_then(|_| current_thread_cpu_100ns());
+    let original_thread_cpu_us = thread_cpu_start_100ns
+        .zip(thread_cpu_end_100ns)
+        .map(|(start, end)| end.saturating_sub(start) / 10);
+    let original_end = prof_t0.map(|_| std::time::Instant::now());
+    let original_us = original_end
+        .zip(prof_t0)
+        .map(|(end, start)| end.saturating_duration_since(start).as_micros() as u64);
     // Wake any worker whose start was still deferred before the frame's
     // flags go. Split roles do not depend on these flags (a part is known by
     // its address or exact source instance, its tier fixed at injection),
     // and the next frame splits only once every part has finished
     // (`LIGHT_IN_FLIGHT` / `P11_IN_FLIGHT` / `P78_IN_FLIGHT`); the flags only
     // weigh the scheduling of this frame's waves.
+    let deferred_start = prof_t0.map(|_| std::time::Instant::now());
     lpt_flush_deferred_wakes();
+    let deferred_end = deferred_start.map(|_| std::time::Instant::now());
+    let deferred_us = deferred_end
+        .zip(deferred_start)
+        .map(|(end, start)| end.saturating_duration_since(start).as_micros() as u64);
+    let pending_start = prof_t0.map(|_| std::time::Instant::now());
     lpt_flush_pending_wakes();
+    let pending_end = pending_start.map(|_| std::time::Instant::now());
+    let pending_us = pending_end
+        .zip(pending_start)
+        .map(|(end, start)| end.saturating_duration_since(start).as_micros() as u64);
+    let flags_start = prof_t0.map(|_| std::time::Instant::now());
     SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     SPLIT_3WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     SPLIT_4WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     P11_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     P78_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
+    let flags_end = flags_start.map(|_| std::time::Instant::now());
+    let flags_us = flags_end
+        .zip(flags_start)
+        .map(|(end, start)| end.saturating_duration_since(start).as_micros() as u64);
     if let Some(t0) = prof_t0 {
+        BW_LAST_RUN_END_US.store(light_prof_now_us(), Ordering::Relaxed);
         thread_local! {
             static RUN_PROF: std::cell::Cell<(Option<std::time::Instant>, u64, u64, u32)> =
                 const { std::cell::Cell::new((None, 0, 0, 0)) };
             static TAIL_PROF: std::cell::RefCell<([(u32, u64, u64); TAIL_SLOTS], u64)> =
                 const { std::cell::RefCell::new(([(0, 0, 0); TAIL_SLOTS], 0)) };
+            static EPILOGUE_PROF: std::cell::Cell<(u64, u64, u64, u64, u64, u64, u32)> =
+                const { std::cell::Cell::new((0, 0, 0, 0, 0, 0, 0)) };
         }
         let now = std::time::Instant::now();
         let dur_us = now.saturating_duration_since(t0).as_micros() as u64;
@@ -3151,6 +3243,39 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
                     total_cpu_us as f64 / 120_000.0,
                     top_str.join(" ")
                 );
+                let p69_start_ms = PHASE_PROF_START_US[69].swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                let p78a_start_ms = PHASE_PROF_START_US[78].swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                tracing::info!("PHASE_START_PROF (120fr): p69_avg_start={p69_start_ms:.2}ms p78a_avg_start={p78a_start_ms:.2}ms");
+                let mut srows: Vec<(usize, u64, u64, usize, u32)> = Vec::with_capacity(16);
+                let mut serial_total_us = 0u64;
+                for pid in 0..128 {
+                    let us = SERIAL_PROF_US[pid].swap(0, Ordering::Relaxed);
+                    let st = SERIAL_PROF_START_US[pid].swap(0, Ordering::Relaxed);
+                    let cnt = SERIAL_PROF_CNT[pid].swap(0, Ordering::Relaxed);
+                    if cnt > 0 {
+                        serial_total_us += us;
+                        let rva = SERIAL_PROF_RVA[pid].load(Ordering::Relaxed);
+                        srows.push((pid, us, st, rva, cnt));
+                    }
+                }
+                if !srows.is_empty() {
+                    srows.sort_unstable_by_key(|r| std::cmp::Reverse(r.1));
+                    let s_str: Vec<String> = srows
+                        .iter()
+                        .take(12)
+                        .map(|&(pid, us, st, rva, cnt)| {
+                            let dur = us as f64 / 120_000.0;
+                            let start = st as f64 / (f64::from(cnt) * 1000.0);
+                            let end = start + (us as f64 / (f64::from(cnt) * 1000.0));
+                            format!("p{pid}(+0x{rva:x})={dur:.2}ms/{cnt}(s={start:.2} e={end:.2})")
+                        })
+                        .collect();
+                    tracing::info!(
+                        "SERIAL_PHASE_PROF (120fr): total={:.2}ms top=[{}]",
+                        serial_total_us as f64 / 120_000.0,
+                        s_str.join(" ")
+                    );
+                }
                 TAIL_PROF.with(|tail_cell| {
                     let mut st = tail_cell.borrow_mut();
                     let mut trows: Vec<(usize, u32, u64, u64)> = st
@@ -3176,9 +3301,26 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
                             )
                         })
                         .collect();
+                    let l1_ms = TAIL_LOOP1_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let l1_n = TAIL_LOOP1_WAIT_CNT.swap(0, Ordering::Relaxed);
+                    let sub_ms = TAIL_SUBMIT_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let sub_n = TAIL_SUBMIT_CNT.swap(0, Ordering::Relaxed);
+                    let l2_ms = TAIL_LOOP2_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let l2_n = TAIL_LOOP2_WAIT_CNT.swap(0, Ordering::Relaxed);
                     tracing::info!(
-                        "PHASE_TAIL_PROF (120fr): run_ms={dur_ms:.2} tail_gap_ms={tail_gap_ms:.2} top=[{}]",
+                        "PHASE_TAIL_PROF (120fr): run_ms={dur_ms:.2} tail_gap_ms={tail_gap_ms:.2} post_wave(l1_wait={l1_ms:.2}ms/{l1_n} submit={sub_ms:.2}ms/{sub_n} l2_wait={l2_ms:.2}ms/{l2_n}) top=[{}]",
                         top_tail.join(" ")
+                    );
+                    let ts_ms = |i: usize| TS_PROF_US[i].swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let ts_n = |i: usize| TS_PROF_CNT[i].swap(0, Ordering::Relaxed);
+                    let bw_wait = BW_WAIT_UPDATE_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let bw_begin = BW_BEGIN_FRAME_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let bw_post = BW_POST_RUN_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let bw_clean = BW_POST_CLEANUP_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    tracing::info!(
+                        "TAIL_SUBMIT_DETAIL_PROF (120fr): replay_ctx={:.2}ms/{} ac580={:.2}ms/{} track_fence={:.2}ms/{} state_resolve={:.2}ms/{} flush_ring={:.2}ms/{} ring_free={:.2}ms/{} | BETWEEN_PROF: post_run={bw_post:.2}ms(cleanup={bw_clean:.2}ms) wait_update={bw_wait:.2}ms begin_frame={bw_begin:.2}ms",
+                        ts_ms(0), ts_n(0), ts_ms(1), ts_n(1), ts_ms(2), ts_n(2),
+                        ts_ms(3), ts_n(3), ts_ms(4), ts_n(4), ts_ms(5), ts_n(5),
                     );
                     st.0 = [(0, 0, 0); TAIL_SLOTS];
                     st.1 = 0;
@@ -3186,6 +3328,37 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
                 cell.set((Some(now), 0, 0, 0));
             } else {
                 cell.set((Some(now), sum_dur, sum_gap, count));
+            }
+        });
+        EPILOGUE_PROF.with(|cell| {
+            let (sum_original, sum_original_cpu, sum_deferred, sum_pending, sum_flags, sum_wrapper_gap, count) = cell.get();
+            let sum_original = sum_original.saturating_add(original_us.unwrap_or(0));
+            let sum_original_cpu = sum_original_cpu.saturating_add(original_thread_cpu_us.unwrap_or(0));
+            let sum_deferred = sum_deferred.saturating_add(deferred_us.unwrap_or(0));
+            let sum_pending = sum_pending.saturating_add(pending_us.unwrap_or(0));
+            let sum_flags = sum_flags.saturating_add(flags_us.unwrap_or(0));
+            let wrapper_end = FRAME_LAST_WRAPPER_PACKED.load(Ordering::Relaxed);
+            let wrapper_gap_us = if wrapper_end == 0 {
+                0
+            } else {
+                let (end_off, _, _) = unpack_tail(wrapper_end);
+                dur_us.saturating_sub(end_off)
+            };
+            let sum_wrapper_gap = sum_wrapper_gap.saturating_add(wrapper_gap_us);
+            let count = count + 1;
+            if count == 120 {
+                tracing::info!(
+                    "RUN_PHASES_EPILOGUE_PROF (120fr): original={:.2}ms original_thread_cpu={:.2}ms wrapper_tail_gap={:.2}ms deferred_wakes={:.3}ms pending_wakes={:.3}ms flags={:.3}ms",
+                    sum_original as f64 / 120_000.0,
+                    sum_original_cpu as f64 / 120_000.0,
+                    sum_wrapper_gap as f64 / 120_000.0,
+                    sum_deferred as f64 / 120_000.0,
+                    sum_pending as f64 / 120_000.0,
+                    sum_flags as f64 / 120_000.0,
+                );
+                cell.set((0, 0, 0, 0, 0, 0, 0));
+            } else {
+                cell.set((sum_original, sum_original_cpu, sum_deferred, sum_pending, sum_flags, sum_wrapper_gap, count));
             }
         });
     }
@@ -3350,6 +3523,46 @@ const WORKER_DONE_CHECKS: [ByteCheck; 4] = [
 // semaphore (`0x43c3b3e..0x43c3bf1`); a full ring skips the sentinel. Then
 // it waits for each task's done event (`0x43c3d48..`) and for each worker's.
 const SITE_WAVE_WAIT: CallSitePatch = CallSitePatch { name: "lpt_wave_wait", rva: 0x43C_3D58, expected: [0xE8, 0x73, 0x47, 0xDB, 0xFB] };
+const SITE_TAIL_SUBMIT: CallSitePatch = CallSitePatch { name: "lpt_tail_submit_prof", rva: 0x43C_3D69, expected: [0xE8, 0x32, 0xC9, 0xDA, 0x00] };
+const SITE_TAIL_LOOP2_WAIT: CallSitePatch = CallSitePatch { name: "lpt_tail_loop2_wait_prof", rva: 0x43C_3DA0, expected: [0xE8, 0x2B, 0x47, 0xDB, 0xFB] };
+const SITE_SERIAL_EXEC: CallSitePatch = CallSitePatch { name: "lpt_exec_serial_phase", rva: 0x43C_3F6E, expected: [0xE8, 0x1D, 0xF9, 0xFF, 0xFF] };
+// Inside `0x02A42D0` (`TAIL_SUBMIT_RVA` target) & `0x23CF4C0` (caller of `run_phases`),
+// installed ONLY when `LARP_LIGHTING_PROF=1` to pinpoint `submit` (7.5-8.7ms) and `between` (13.1ms).
+const SITE_TS_REPLAY_CTX: CallSitePatch = CallSitePatch { name: "ts_replay_ctx", rva: 0x02A_4389, expected: [0xE8, 0xF2, 0x0B, 0x1D, 0x02] };
+const SITE_TS_AC580: CallSitePatch = CallSitePatch { name: "ts_ac580", rva: 0x02A_445A, expected: [0xE8, 0x21, 0x81, 0x30, 0x05] };
+const SITE_TS_TRACK_FENCE: CallSitePatch = CallSitePatch { name: "ts_track_fence", rva: 0x02A_4478, expected: [0xE8, 0x53, 0x05, 0x1D, 0x02] };
+const SITE_TS_STATE_RESOLVE: CallSitePatch = CallSitePatch { name: "ts_state_resolve", rva: 0x02A_44E3, expected: [0xE8, 0x48, 0x54, 0xB0, 0x04] };
+const SITE_TS_FLUSH_1: CallSitePatch = CallSitePatch { name: "ts_flush_1", rva: 0x02A_4379, expected: [0xE8, 0x02, 0x6F, 0xE1, 0x04] };
+const SITE_TS_FLUSH_2: CallSitePatch = CallSitePatch { name: "ts_flush_2", rva: 0x02A_43BF, expected: [0xE8, 0xBC, 0x6E, 0xE1, 0x04] };
+const SITE_TS_FLUSH_3: CallSitePatch = CallSitePatch { name: "ts_flush_3", rva: 0x02A_454B, expected: [0xE8, 0x30, 0x6D, 0xE1, 0x04] };
+const SITE_TS_FLUSH_4: CallSitePatch = CallSitePatch { name: "ts_flush_4", rva: 0x02A_4586, expected: [0xE8, 0xF5, 0x6C, 0xE1, 0x04] };
+const SITE_TS_RING_FREE: CallSitePatch = CallSitePatch { name: "ts_ring_free", rva: 0x02A_4592, expected: [0xE8, 0x69, 0x7E, 0x30, 0x05] };
+const SITE_BW_WAIT_UPDATE: CallSitePatch = CallSitePatch { name: "bw_wait_update", rva: 0x23C_F4D7, expected: [0xE8, 0x04, 0xE2, 0x3E, 0xFF] };
+const SITE_BW_POST_CLEANUP: CallSitePatch = CallSitePatch { name: "bw_post_cleanup", rva: 0x23C_F54F, expected: [0xE8, 0x4C, 0x00, 0x00, 0x00] };
+const TS_REPLAY_CTX_RVA: usize = 0x0247_4F80;
+const TS_AC580_RVA: usize = 0x055A_C580;
+const TS_TRACK_FENCE_RVA: usize = 0x0247_49D0;
+const TS_STATE_RESOLVE_RVA: usize = 0x04DA_9930;
+const TS_FLUSH_RING_RVA: usize = 0x050B_B280;
+const TS_RING_FREE_RVA: usize = 0x055A_C400;
+const BW_WAIT_UPDATE_RVA: usize = 0x017B_D6E0;
+const BW_POST_CLEANUP_RVA: usize = 0x023C_F5A0;
+static TS_PROF_US: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static TS_PROF_CNT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static BW_WAIT_UPDATE_US: AtomicU64 = AtomicU64::new(0);
+static BW_BEGIN_FRAME_US: AtomicU64 = AtomicU64::new(0);
+static BW_POST_RUN_US: AtomicU64 = AtomicU64::new(0);
+static BW_POST_CLEANUP_US: AtomicU64 = AtomicU64::new(0);
+static BW_LAST_RUN_END_US: AtomicU64 = AtomicU64::new(0);
+static BW_LAST_WAIT_END_US: AtomicU64 = AtomicU64::new(0);
+const SERIAL_EXEC_RVA: usize = 0x043C_3890;
+const TAIL_SUBMIT_RVA: usize = 0x0517_06A0;
+static TAIL_LOOP1_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static TAIL_LOOP1_WAIT_CNT: AtomicU64 = AtomicU64::new(0);
+static TAIL_SUBMIT_US: AtomicU64 = AtomicU64::new(0);
+static TAIL_SUBMIT_CNT: AtomicU64 = AtomicU64::new(0);
+static TAIL_LOOP2_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static TAIL_LOOP2_WAIT_CNT: AtomicU64 = AtomicU64::new(0);
 /// `mov edx, INFINITE; jmp [WaitForSingleObject]`.
 const WAVE_WAIT_RVA: usize = 0x0017_84D0;
 /// The workers the title woke for the wave in flight: its sentinel loop's bound.
@@ -3825,7 +4038,7 @@ enum LptMode {
 
 fn parse_lpt_mode(val: Option<&str>) -> LptMode {
     let Some(val) = val else {
-        return LptMode::All;
+        return LptMode::TopN(4);
     };
     let s = val.trim().to_ascii_lowercase();
     match s.as_str() {
@@ -3977,13 +4190,25 @@ fn fast_pop_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     CREDIT_HOOKS_READY.load(Ordering::Relaxed)
         && *ENABLED.get_or_init(|| {
-            default_on(std::env::var("LARP_SUBRENDER_FAST_POP").ok().as_deref()) && lpt_dynamic_pop_enabled()
+            parse_fast_pop(std::env::var("LARP_SUBRENDER_FAST_POP").ok().as_deref()) && lpt_dynamic_pop_enabled()
         })
+}
+
+fn parse_fast_pop(value: Option<&str>) -> bool {
+    value.is_some_and(|value| ["1", "true", "on", "yes"].iter().any(|v| value.trim().eq_ignore_ascii_case(v)))
 }
 
 fn a2_first_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("LARP_SUBRENDER_A2_FIRST").as_deref() == Ok("1"))
+}
+
+/// Default ON: hoist `p90 (+0x527b80)` (the upstream producer unlocking the shared
+/// `dep_sem` gating `P78A`, `P11A`, `p69`, `p13`, `p14`) to the front of the wave.
+/// Set `LARP_SUBRENDER_HOIST_P90=0` to disable.
+fn hoist_p90_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| default_on(std::env::var("LARP_SUBRENDER_HOIST_P90").ok().as_deref()))
 }
 
 /// The three-way producer is the exact Part A instance, until a worker takes it.
@@ -4582,13 +4807,153 @@ fn lpt_wake_wave(base: usize, pending: usize) {
 /// Replaces `0x43c3d58: call 0x1784d0`, the render thread's wait for the
 /// done event of a wave's task: the first thing it waits for after the
 /// sentinel loop, whose every path ends here with the queue mutex left.
+/// Profiler-only hook at `0x43c3f6e` (`call 0x43c3890`): times serial phases
+/// (`flags[pid] == 0x80000000`) executed directly on the main Render thread.
+extern "system" fn lpt_exec_serial_phase(phase: usize) -> u64 {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let (pid, fn_rva) = if phase != 0 && base != 0 {
+        // SAFETY: `phase` is a live `RagePhase` popped by `run_phases`.
+        unsafe {
+            let fn_ptr = ((phase + 0x08) as *const usize).read();
+            let pid = ((phase + 0x1C) as *const u32).read() as usize;
+            (pid.min(127), fn_ptr.wrapping_sub(base))
+        }
+    } else {
+        (127, 0)
+    };
+    let start = RUN_START_US.load(Ordering::Relaxed);
+    let t0 = light_prof_now_us();
+    // SAFETY: `base + 0x43c3890` is the byte-verified serial phase dispatch thunk.
+    let orig: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(base + SERIAL_EXEC_RVA) };
+    let ret = orig(phase);
+    let t1 = light_prof_now_us();
+    SERIAL_PROF_US[pid].fetch_add(t1.saturating_sub(t0), Ordering::Relaxed);
+    SERIAL_PROF_START_US[pid].fetch_add(t0.saturating_sub(start), Ordering::Relaxed);
+    SERIAL_PROF_RVA[pid].store(fn_rva, Ordering::Relaxed);
+    SERIAL_PROF_CNT[pid].fetch_add(1, Ordering::Relaxed);
+    ret
+}
+
 /// Makes the wakes `lpt_wake_wave` held back, then waits as the title does.
 extern "system" fn lpt_wave_wait(event: usize) -> usize {
     lpt_flush_deferred_wakes();
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: `base + 0x1784d0` is the byte-verified wait the call named.
     let wait: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + WAVE_WAIT_RVA) };
-    wait(event)
+    if lighting_prof_enabled() {
+        let t0 = light_prof_now_us();
+        let ret = wait(event);
+        TAIL_LOOP1_WAIT_US.fetch_add(light_prof_now_us().saturating_sub(t0), Ordering::Relaxed);
+        TAIL_LOOP1_WAIT_CNT.fetch_add(1, Ordering::Relaxed);
+        ret
+    } else {
+        wait(event)
+    }
+}
+
+extern "system" fn lpt_tail_submit_prof(ctx: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let func: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + TAIL_SUBMIT_RVA) };
+    let t0 = light_prof_now_us();
+    let ret = func(ctx);
+    TAIL_SUBMIT_US.fetch_add(light_prof_now_us().saturating_sub(t0), Ordering::Relaxed);
+    TAIL_SUBMIT_CNT.fetch_add(1, Ordering::Relaxed);
+    ret
+}
+
+extern "system" fn lpt_tail_loop2_wait_prof(event: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let wait: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + WAVE_WAIT_RVA) };
+    let t0 = light_prof_now_us();
+    let ret = wait(event);
+    TAIL_LOOP2_WAIT_US.fetch_add(light_prof_now_us().saturating_sub(t0), Ordering::Relaxed);
+    TAIL_LOOP2_WAIT_CNT.fetch_add(1, Ordering::Relaxed);
+    ret
+}
+
+extern "system" fn ts_replay_ctx_prof(a: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let f: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + TS_REPLAY_CTX_RVA) };
+    let t0 = light_prof_now_us();
+    let ret = f(a);
+    TS_PROF_US[0].fetch_add(light_prof_now_us().saturating_sub(t0), Ordering::Relaxed);
+    TS_PROF_CNT[0].fetch_add(1, Ordering::Relaxed);
+    ret
+}
+
+extern "system" fn ts_ac580_prof(a: usize, b: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let f: extern "system" fn(usize, usize) -> usize = unsafe { std::mem::transmute(base + TS_AC580_RVA) };
+    let t0 = light_prof_now_us();
+    let ret = f(a, b);
+    TS_PROF_US[1].fetch_add(light_prof_now_us().saturating_sub(t0), Ordering::Relaxed);
+    TS_PROF_CNT[1].fetch_add(1, Ordering::Relaxed);
+    ret
+}
+
+extern "system" fn ts_track_fence_prof(a: usize, b: usize, c: usize, d: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let f: extern "system" fn(usize, usize, usize, usize) -> usize =
+        unsafe { std::mem::transmute(base + TS_TRACK_FENCE_RVA) };
+    let t0 = light_prof_now_us();
+    let ret = f(a, b, c, d);
+    TS_PROF_US[2].fetch_add(light_prof_now_us().saturating_sub(t0), Ordering::Relaxed);
+    TS_PROF_CNT[2].fetch_add(1, Ordering::Relaxed);
+    ret
+}
+
+extern "system" fn ts_state_resolve_prof(a: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let f: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + TS_STATE_RESOLVE_RVA) };
+    let t0 = light_prof_now_us();
+    let ret = f(a);
+    TS_PROF_US[3].fetch_add(light_prof_now_us().saturating_sub(t0), Ordering::Relaxed);
+    TS_PROF_CNT[3].fetch_add(1, Ordering::Relaxed);
+    ret
+}
+
+extern "system" fn ts_flush_ring_prof(a: usize, b: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let f: extern "system" fn(usize, usize) -> usize = unsafe { std::mem::transmute(base + TS_FLUSH_RING_RVA) };
+    let t0 = light_prof_now_us();
+    let ret = f(a, b);
+    TS_PROF_US[4].fetch_add(light_prof_now_us().saturating_sub(t0), Ordering::Relaxed);
+    TS_PROF_CNT[4].fetch_add(1, Ordering::Relaxed);
+    ret
+}
+
+extern "system" fn ts_ring_free_prof(a: usize, b: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let f: extern "system" fn(usize, usize) -> usize = unsafe { std::mem::transmute(base + TS_RING_FREE_RVA) };
+    let t0 = light_prof_now_us();
+    let ret = f(a, b);
+    TS_PROF_US[5].fetch_add(light_prof_now_us().saturating_sub(t0), Ordering::Relaxed);
+    TS_PROF_CNT[5].fetch_add(1, Ordering::Relaxed);
+    ret
+}
+
+extern "system" fn bw_wait_update_prof(sem: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let f: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + BW_WAIT_UPDATE_RVA) };
+    let t0 = light_prof_now_us();
+    let run_end = BW_LAST_RUN_END_US.swap(0, Ordering::Relaxed);
+    if run_end != 0 {
+        BW_POST_RUN_US.fetch_add(t0.saturating_sub(run_end), Ordering::Relaxed);
+    }
+    let ret = f(sem);
+    let t1 = light_prof_now_us();
+    BW_WAIT_UPDATE_US.fetch_add(t1.saturating_sub(t0), Ordering::Relaxed);
+    BW_LAST_WAIT_END_US.store(t1, Ordering::Relaxed);
+    ret
+}
+
+extern "system" fn bw_post_cleanup_prof(ctx: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let f: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + BW_POST_CLEANUP_RVA) };
+    let t0 = light_prof_now_us();
+    let ret = f(ctx);
+    BW_POST_CLEANUP_US.fetch_add(light_prof_now_us().saturating_sub(t0), Ordering::Relaxed);
+    ret
 }
 
 /// Replaces `0x43c407a: call 0x5930` (`SetEvent(worker[i].start_event)` on the
@@ -4680,11 +5045,13 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let count = bounded - pinned;
                 let mut tasks: [(usize, u32); 128] = [(0, 0); 128];
                 let mut phases: [usize; 128] = [0; 128];
-                let use_ema = matches!(mode, LptMode::Dynamic | LptMode::All);
+                let use_ema = mode != LptMode::Off;
                 let (allow_dep, cap_hoist, dep_mode_name) = hoist_dep_cfg();
                 let limit = initial_hoist_limit(mode, cap_hoist, room);
                 let p11_split = P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
                 let p78_split = P78_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+                let hoist_p90 = hoist_p90_enabled();
+                let mut has_p90_hoist = false;
                 let mut dep_total = 0u32;
                 let mut dep_ready = 0u32;
                 let mut dep_neg = 0u32;
@@ -4730,16 +5097,21 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                                         0
                                     };
                                     let fn_rva = fn_ptr.wrapping_sub(base);
-                                    lpt_resolve_weight(
-                                        ema,
-                                        phase_seed_kind(phase),
-                                        split_3way,
-                                        split_4way,
-                                        p11_split,
-                                        p78_split,
-                                        pid,
-                                        fn_rva,
-                                    )
+                                    if hoist_p90 && dep_sem == 0 && pid == 90 && fn_rva == 0x0052_7B80 {
+                                        has_p90_hoist = true;
+                                        u32::MAX - 1
+                                    } else {
+                                        lpt_resolve_weight(
+                                            ema,
+                                            phase_seed_kind(phase),
+                                            split_3way,
+                                            split_4way,
+                                            p11_split,
+                                            p78_split,
+                                            pid,
+                                            fn_rva,
+                                        )
+                                    }
                                 }
                             } else {
                                 0
@@ -4769,6 +5141,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 {
                     LATE_PRODUCER_BIASES.set(LATE_PRODUCER_BIASES.get().wrapping_add(1));
                 }
+                let limit = if has_p90_hoist { (limit + 1).min(room) } else { limit };
                 let mut out: [usize; 128] = [0; 128];
                 let initial =
                     lpt_order_wave(&mut tasks[..count], &phases[..count], order.as_ref(), mode, limit, &mut out[..count]);
@@ -4852,7 +5225,8 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
     let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B640) };
     let res = lock_fn(mutex);
 
-    if base == 0 || lpt_mode() == LptMode::Off || !CREDIT_HOOKS_READY.load(Ordering::Relaxed) {
+    let mode = lpt_mode();
+    if base == 0 || mode == LptMode::Off || !CREDIT_HOOKS_READY.load(Ordering::Relaxed) {
         return res;
     }
 
@@ -4889,7 +5263,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         }
 
         const DYN_HEAVY_US: u32 = 3_000;
-        let use_ema = matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
+        let use_ema = mode != LptMode::Off;
         let (allow_dep, _, _) = hoist_dep_cfg();
         let head_phase = (head_ptr as *const usize).read();
         let order = LightingOrder::current(
@@ -4923,7 +5297,9 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         let mut segment_end = (slot0 + count) & 127;
         let mut producer_j = None;
         let mut a1_j = None;
+        let mut p78b_j = None;
         let mut best_phase = 0;
+        let p78b_addr = P78_B_PHASE.addr();
         for j in 1..count {
             let ptr = ring.add((read_idx + 1 + j) & 127).read();
             if ptr == 0 {
@@ -4939,6 +5315,9 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
                 }
                 if order.as_ref().is_some_and(|order| order.a1 == Some(phase)) {
                     a1_j = Some(j);
+                }
+                if phase == p78b_addr {
+                    p78b_j = Some(j);
                 }
                 if w > best_w {
                     best_phase = phase;
@@ -4958,6 +5337,16 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
 
         if head_ready && (best_w < DYN_HEAVY_US || best_w <= head_w) {
             best_j = 0;
+        }
+        // P78B only becomes hoistable once P78A Stage 1 finishes (~9 ms into the wave)
+        // and dominates frame tails (97.5% of frames); pop it immediately even when its
+        // own duration (~2.6 ms) sits below `DYN_HEAVY_US`.
+        if let Some(pj) = p78b_j
+            && head_phase != p78b_addr
+            && (best_j == 0 || best_w < 6_000)
+        {
+            best_j = pj;
+            best_phase = p78b_addr;
         }
         if let Some(order) = order {
             best_j = order.worker_pick(head_ready.then_some(head_phase), best_phase, best_j, producer_j, a1_j);
@@ -5683,9 +6072,16 @@ static LIGHT_63B4_TARGET: AtomicUsize = AtomicUsize::new(0);
 static PHASE_PROF_US: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
 static PHASE_PROF_RVA: [AtomicUsize; 128] = [const { AtomicUsize::new(0) }; 128];
 static PHASE_PROF_CNT: [AtomicU32; 128] = [const { AtomicU32::new(0) }; 128];
+static PHASE_PROF_START_US: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
+static SERIAL_PROF_US: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
+static SERIAL_PROF_START_US: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
+static SERIAL_PROF_RVA: [AtomicUsize; 128] = [const { AtomicUsize::new(0) }; 128];
+static SERIAL_PROF_CNT: [AtomicU32; 128] = [const { AtomicU32::new(0) }; 128];
 const TAIL_SLOTS: usize = 136;
 static RUN_START_US: AtomicU64 = AtomicU64::new(0);
+static P78_DEP_SEM_WATCH: AtomicUsize = AtomicUsize::new(0);
 static FRAME_LAST_PACKED: AtomicU64 = AtomicU64::new(0);
+static FRAME_LAST_WRAPPER_PACKED: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn pack_tail(end_off_us: u64, dur_us: u64, slot: usize) -> u64 {
@@ -5836,7 +6232,7 @@ fn light_sync_reset(wait_for_a1: bool) -> u64 {
 fn light_sync_reset_with(wait_for_a1: bool, targeted: bool) -> u64 {
     static LATE: OnceLock<bool> = OnceLock::new();
     let measure = *LATE.get_or_init(|| {
-        let on = default_on(std::env::var("LARP_SUBRENDER_LATE_PRODUCER").ok().as_deref());
+        let on = default_off(std::env::var("LARP_SUBRENDER_LATE_PRODUCER").ok().as_deref());
         tracing::info!(on, "subrender: rank repeatedly late split producers (LARP_SUBRENDER_LATE_PRODUCER)");
         on
     });
@@ -6647,6 +7043,10 @@ fn inject_p78_split(list: usize, base: usize) -> bool {
         p78_sync_reset();
         // Only this exact instance becomes P78 Part A (`lpt_exec_task`).
         P78_SRC_PHASE.store(src_phase, Ordering::Release);
+        if lighting_prof_enabled() {
+            let dep_sem = (src_phase as *const usize).read();
+            P78_DEP_SEM_WATCH.store(dep_sem, Ordering::Release);
+        }
         P78_B_PHASE.write(p78_part_b_entry as *const () as usize, src_this, src_arg, 0x4E);
 
         for j in (pj + 1..count).rev() {
@@ -8010,7 +8410,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         TLS_P78_ROLE.with(|c| c.set(p78_role));
     }
 
-    let track_ema = ema_slot.is_some() && matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
+    let track_ema = ema_slot.is_some() && lpt_mode() != LptMode::Off;
     let t0 = if track_ema || lighting_prof_enabled() {
         light_prof_now_us()
     } else {
@@ -8045,6 +8445,26 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         PHASE_PROF_RVA[prof_pid].store(prof_rva, Ordering::Relaxed);
         let start = RUN_START_US.load(Ordering::Acquire);
         if start != 0 && end_us >= start {
+            if prof_pid == 69 || p78_kind == 1 {
+                PHASE_PROF_START_US[prof_pid].fetch_add(t0.saturating_sub(start), Ordering::Relaxed);
+            }
+            let dep = P78_DEP_SEM_WATCH.load(Ordering::Acquire);
+            if dep != 0 {
+                // SAFETY: `dep` is `P78_SRC_PHASE`'s live `dep_sem` captured this frame.
+                let val = unsafe { (*(dep as *const AtomicI32)).load(Ordering::Acquire) };
+                if val < 0 && P78_DEP_SEM_WATCH.compare_exchange(dep, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                    static DEP_UNLOCK_LOG: AtomicU64 = AtomicU64::new(0);
+                    let n = DEP_UNLOCK_LOG.fetch_add(1, Ordering::Relaxed);
+                    if n < 15 || n % 120 == 0 {
+                        tracing::info!(
+                            "P78_DEP_UNLOCK (n={n}): unlocked_by=p{prof_pid}(+0x{prof_rva:x}) start={:.2}ms dur={:.2}ms end={:.2}ms dep={dep:#x} val={val}",
+                            t0.saturating_sub(start) as f64 / 1000.0,
+                            dt as f64 / 1000.0,
+                            (end_us - start) as f64 / 1000.0,
+                        );
+                    }
+                }
+            }
             let slot = tail_slot_for(prof_pid, light_kind, p11_kind, p78_kind);
             FRAME_LAST_PACKED.fetch_max(pack_tail(end_us - start, dt, slot), Ordering::Relaxed);
         }
@@ -8187,6 +8607,17 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         release_credit(&ACTIVE_DYN_HOISTED);
     }
     restore_current_thread_priority(prev_prio);
+    if lighting_prof_enabled() {
+        let start = RUN_START_US.load(Ordering::Acquire);
+        let end = light_prof_now_us();
+        if start != 0 && end >= start {
+            let slot = tail_slot_for(prof_pid, light_kind, p11_kind, p78_kind);
+            FRAME_LAST_WRAPPER_PACKED.fetch_max(
+                pack_tail(end - start, end.saturating_sub(t0), slot),
+                Ordering::Relaxed,
+            );
+        }
+    }
     res
 }
 
@@ -8326,6 +8757,31 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
             }
         } else if subrender_defer_wake_enabled() {
             tracing::warn!("subrender wake: wave hooks missing, workers wake as the title wakes them");
+        }
+
+        if lighting_prof_enabled() {
+            match install_sites(
+                base,
+                &[
+                    (SITE_SERIAL_EXEC, call(lpt_exec_serial_phase as *const () as usize)),
+                    (SITE_TAIL_SUBMIT, call(lpt_tail_submit_prof as *const () as usize)),
+                    (SITE_TAIL_LOOP2_WAIT, call(lpt_tail_loop2_wait_prof as *const () as usize)),
+                    (SITE_TS_REPLAY_CTX, call(ts_replay_ctx_prof as *const () as usize)),
+                    (SITE_TS_AC580, call(ts_ac580_prof as *const () as usize)),
+                    (SITE_TS_TRACK_FENCE, call(ts_track_fence_prof as *const () as usize)),
+                    (SITE_TS_STATE_RESOLVE, call(ts_state_resolve_prof as *const () as usize)),
+                    (SITE_TS_FLUSH_1, call(ts_flush_ring_prof as *const () as usize)),
+                    (SITE_TS_FLUSH_2, call(ts_flush_ring_prof as *const () as usize)),
+                    (SITE_TS_FLUSH_3, call(ts_flush_ring_prof as *const () as usize)),
+                    (SITE_TS_FLUSH_4, call(ts_flush_ring_prof as *const () as usize)),
+                    (SITE_TS_RING_FREE, call(ts_ring_free_prof as *const () as usize)),
+                    (SITE_BW_WAIT_UPDATE, call(bw_wait_update_prof as *const () as usize)),
+                    (SITE_BW_POST_CLEANUP, call(bw_post_cleanup_prof as *const () as usize)),
+                ],
+            ) {
+                Ok(()) => tracing::info!("subrender prof: installed serial + post-wave tail + detail/between profiler"),
+                Err(e) => tracing::warn!("subrender prof: serial/tail profiler skipped: {e}"),
+            }
         }
 
         // 3. Phase splitting prerequisites: `run_phases` detour, `lpt_exec_task`

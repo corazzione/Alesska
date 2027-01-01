@@ -567,6 +567,9 @@ fn report(
     let runtime = runtime_version(build.as_deref(), launcher_build, version);
     let mut devices = gpu_lines(hw, Some(&scrub));
     devices.extend(memory_lines(hw, Some(&scrub)));
+    if let Some(cpu) = hardware::cpu_name() {
+        devices.push(format!("CPU: {}", scrub.line(&cpu)));
+    }
     let mut text = format!(
         "Alesska diagnostics\nLauncher {version} (build {launcher_build})\nRuntime {runtime} (build {})\n\
          OS: {}\n{}\nLogical cores: {}\n",

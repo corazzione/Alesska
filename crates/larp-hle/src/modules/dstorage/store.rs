@@ -194,7 +194,11 @@ impl Store {
             zlib_rotation: ZlibRotation::Always,
             zlib_read_only: AtomicBool::new(false),
             clock: AtomicU64::new(0),
-            free_floor: retention_floor(None, 0),
+            // Unit fixtures use temporary files on the host volume, which
+            // may have less than the production 12 GiB reserve available.
+            // `open` replaces this with the measured production floor before
+            // publishing the store.
+            free_floor: if cfg!(test) { 0 } else { retention_floor(None, 0) },
             bcpack_bytes: AtomicU64::new(HEADER),
             zlib_bytes: AtomicU64::new(0),
             effective_zlib_cap: AtomicU64::new(DEFAULT_ZLIB_CAP_MB << 20),
@@ -2327,6 +2331,7 @@ mod tests {
 
         let dir = TempDir::new("auto-budget");
         let mut store = Store::new(&dir.0, DEFAULT_CAP_GB << 30);
+        store.free_floor = retention_floor(None, 80 << 30);
         let low = store.free_floor + DISK_MARGIN - (3 << 30);
         assert_eq!(startup_bcpack_limit(&store, 14 << 30, low), 16 << 30);
         store.auto_bcpack_cap = true;

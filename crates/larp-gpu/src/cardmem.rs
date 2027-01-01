@@ -802,6 +802,15 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         .map(|(pool, bytes)| format!("{pool:?} {}", mb(*bytes)))
         .collect::<Vec<_>>()
         .join(", ");
+    let host_pools = if std::env::var_os("LARP_LOG_HOST_MEMORY").is_some_and(|v| v == "1") {
+        a.largest(crate::hostmem::Place::Pc)
+            .iter()
+            .map(|(pool, bytes)| format!("{pool:?} {}", mb(*bytes)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        String::new()
+    };
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
     let [placed_card_free_mb, placed_fixed_tiles_free_mb, placed_geometry_tiles_free_mb] =
         crate::heaps::card_free_mb();
@@ -815,6 +824,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     let [idle_lowered, idle_raised, idle_max_us] = crate::resource::priority_counts();
     tracing::info!(
         pools = %pools,
+        host_pools = %host_pools,
         idle_lowered,
         idle_raised,
         idle_max_us,

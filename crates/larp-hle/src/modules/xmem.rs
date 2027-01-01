@@ -360,6 +360,18 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc: placed by the host"
         );
     }
+    if std::env::var_os("LARP_LOG_XMEM_ALLOCS").is_some_and(|value| value == "1") {
+        tracing::info!(
+            at = format_args!("{at:p}"),
+            size,
+            asked_kind = format_args!("{asked_kind:#x}"),
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            asked_protect = format_args!("{asked_protect:#x}"),
+            protect = format_args!("{protect:#x}"),
+            "XMemVirtualAlloc: opt-in allocation detail"
+        );
+    }
     larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
     if on_demand {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
@@ -1696,6 +1708,15 @@ fn commit(base: usize, len: usize, slice: &Slice) -> Result<(), u32> {
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        if std::env::var_os("LARP_LOG_XMEM_ALLOCS").is_some_and(|value| value == "1") {
+            tracing::info!(
+                at = format_args!("{base:#x}"),
+                len,
+                first_page = slice.index,
+                page_count = len.div_ceil(PAGE),
+                "XMem physical section: committed mapped pages"
+            );
+        }
         for i in pages {
             committed[i / 64].fetch_or(1 << (i % 64), Release);
         }

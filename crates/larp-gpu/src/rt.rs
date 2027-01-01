@@ -2148,7 +2148,18 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
     true
 }
 
+/// Monotonic generation bumped whenever `MAP` or `HEAP_SLOTS` mutates,
+/// letting [`heap_structures_cached`] skip per-dispatch locks and walks
+/// on repeat RT dispatches within the same command list.
+static HEAP_STRUCTURES_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn bump_heap_structures_gen() {
+    HEAP_STRUCTURES_GEN.fetch_add(1, Ordering::Release);
+}
+
 fn map() -> std::sync::RwLockWriteGuard<'static, Option<Structures>> {
+    bump_heap_structures_gen();
     MAP.write().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -3690,6 +3701,7 @@ static SLOTS_EPOCH: AtomicU64 = AtomicU64::new(0);
 fn heap_slots_mut() -> std::sync::MutexGuard<'static, Option<Slots>> {
     let guard = heap_slots();
     SLOTS_EPOCH.fetch_add(1, Ordering::Relaxed);
+    bump_heap_structures_gen();
     guard
 }
 
@@ -3907,6 +3919,31 @@ fn slot_owners(
 /// made, and the list keeps what every slot shows and the structure at its title address now
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
+#[inline]
+fn heap_structures_cache_hit(cached: (u64, u64), list_id: u64, epoch: u64) -> bool {
+    epoch != 0 && cached.0 == list_id && cached.1 == epoch
+}
+
+/// Fast cached entry point for [`heap_structures`]: skips lock acquisitions
+/// and slot/map walks when `list` already retained all active heap structures
+/// at the current [`HEAP_STRUCTURES_GEN`] epoch.
+pub(crate) fn heap_structures_cached(list: &HostList, hash: &str, cached: &mut (u64, u64)) -> bool {
+    let id = list.id();
+    let epoch = HEAP_STRUCTURES_GEN.load(Ordering::Acquire);
+    if heap_structures_cache_hit(*cached, id, epoch) && made().is_some() {
+        list.note_rt_read();
+        H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    if heap_structures(list, hash) {
+        *cached = (id, epoch);
+        true
+    } else {
+        *cached = (0, 0);
+        false
+    }
+}
+
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     if made().is_none() {
         count(hash, P_DROPPED);
@@ -4002,10 +4039,13 @@ pub(crate) fn counters() -> Option<u64> {
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
-    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.iter().any(|h| h == hash) {
-        said.push(hash.to_owned());
+    static SAID: OnceLock<std::sync::RwLock<crate::host::FastSet<String>>> = OnceLock::new();
+    let lock = SAID.get_or_init(|| std::sync::RwLock::new(crate::host::FastSet::default()));
+    if lock.read().unwrap_or_else(|e| e.into_inner()).contains(hash) {
+        return;
+    }
+    let mut said = lock.write().unwrap_or_else(|e| e.into_inner());
+    if said.insert(hash.to_owned()) {
         tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
     }
 }
@@ -4027,14 +4067,16 @@ pub(crate) fn walks_unbuilt(hash: &str) -> bool {
     if !run {
         dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
     } else {
-        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.iter().any(|h| h == hash) {
-            said.push(hash.to_owned());
-            tracing::warn!(
-                hash,
-                "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
-            );
+        static SAID: OnceLock<std::sync::RwLock<crate::host::FastSet<String>>> = OnceLock::new();
+        let lock = SAID.get_or_init(|| std::sync::RwLock::new(crate::host::FastSet::default()));
+        if !lock.read().unwrap_or_else(|e| e.into_inner()).contains(hash) {
+            let mut said = lock.write().unwrap_or_else(|e| e.into_inner());
+            if said.insert(hash.to_owned()) {
+                tracing::warn!(
+                    hash,
+                    "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
+                );
+            }
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -6603,8 +6645,9 @@ fn record_jobs(
         }
         let mut positions = LastDecode::default();
         for job in &mut jobs {
+            let zeros = u32::from(zeros_while_loading(job.flags));
             for &(g, (source, bias), vertices, stride) in &job.positions {
-                let constants = [vertices, stride, bias as u32, 0];
+                let constants = [vertices, stride, bias as u32, zeros];
                 let gpu = positions.output(source, constants, base + at, || {
                     // SAFETY: an open list, live buffers (the copy is held by the list).
                     unsafe {
@@ -7980,7 +8023,12 @@ fn uav_barriers_or_global<'a>(resources: impl IntoIterator<Item = &'a ID3D12Reso
 
 fn scoped_rt_barriers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_RT_SCOPED_BARRIERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_RT_SCOPED_BARRIERS").ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
 }
 
 fn rt_barriers<'a>(
@@ -8246,6 +8294,48 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
     }
 }
 
+/// Whether a structure built with `flags` gets corners of 0 where its positions are no numbers
+/// yet, in place of NaN ([`POSITIONS`]): on AMD cards if it takes updates, `LARP_RT_LOADING_ZEROS`
+/// decides for every card.
+fn zeros_while_loading(flags: u32) -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("LARP_RT_LOADING_ZEROS").ok().map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "" | "0" | "off" | "false" | "no"
+            )
+        })
+    });
+    let vendor = if crate::vendor::policy().vendor == crate::vendor::Vendor::Amd {
+        0x1002
+    } else {
+        0
+    };
+    zeros_for(asked, vendor, flags)
+}
+
+fn zeros_for(asked: Option<bool>, vendor: u32, flags: u32) -> bool {
+    const AMD: u32 = 0x1002;
+    flags & ALLOW_UPDATE != 0 && asked.unwrap_or(vendor == AMD)
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_structure_that_takes_updates_gets_zeros_and_only_amd_by_itself() {
+    let (updates, update, once) = (0x05, 0x25, 0x04);
+    for (vendor, by_itself) in [(0x1002, true), (0x10de, false), (0x8086, false), (0, false)] {
+        for flags in [updates, update] {
+            assert_eq!(zeros_for(None, vendor, flags), by_itself, "{vendor:#x} {flags:#x}");
+            assert!(zeros_for(Some(true), vendor, flags), "{vendor:#x} {flags:#x}: asked for");
+            assert!(!zeros_for(Some(false), vendor, flags), "{vendor:#x} {flags:#x}: switched off");
+        }
+        for asked in [None, Some(true), Some(false)] {
+            assert!(!zeros_for(asked, vendor, once), "{vendor:#x} {asked:?}: built once");
+        }
+    }
+}
+
 /// The console's vertex format 16, a quantised position of 8 bytes, as the console's builder
 /// decodes it (`LeafRehydration` block 404), written as R32G32B32_FLOAT
 /// for every vertex of a geometry, one vertex a thread. [`HEADER`] bytes before the vertex
@@ -8255,7 +8345,7 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
 /// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
 const POSITIONS: &str = r"
-cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
+cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint zeros; };
 ByteAddressBuffer vb : register(t0);
 RWByteAddressBuffer outb : register(u0);
 [numthreads(64, 1, 1)]
@@ -8271,9 +8361,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
     uint3 u = asuint(o);
     uint3 m = u & 0x7FFFFFFFu;
-    // Map NaN, +/-Inf, or |coord| > 1e10 (0x501502F9) to quiet NaN (DXR inactive triangle).
+    // Map NaN, +/-Inf, or |coord| > 1e10 (0x501502F9) to quiet NaN (DXR inactive triangle) or 0.
     if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
-        u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+        uint none = zeros != 0u ? 0u : 0x7FC00000u;
+        u = uint3(none, none, none);
     }
     outb.Store3(12u * v, u);
 }

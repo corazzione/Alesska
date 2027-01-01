@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.2 — 2026-12-27
+
+- Lowered the default DStorage decoded-data cache from 192 MiB to zero on systems with 15–23 GiB of RAM. The explicit `LARP_INFLATE_CACHE_MB` override remains available, and higher-memory tiers are unchanged. Across three clean 1080p FSR Quality passes, the mean was 28.67 FPS, 40.79 ms p95 and 9.71 GiB mean peak working set, compared with 27.69 FPS, 42.22 ms p95 and 10.06 GiB in the control run.
+- Fixed DLSS-NR local model validation for valid Windows 8.3 paths, including short user-profile names used by TEMP. The runtime still pins directory and model handles and rejects redirected paths.
+- A follow-up three-pass check of the core candidate with the previously used shader cache averaged 29.50 FPS and 40.49 ms p95. This result is not attributed to the DLSS-NR path fix.
+
+- Added an opt-in PresentMon diagnostic runner for CPU, GPU and presentation timing. Clean benchmark passes remain unchanged.
+
+- The System page now shows a copyable hardware profile with CPU model, GPU, VRAM, memory, driver and OS when available. Diagnostic reports also include the CPU model.
+- Hardware details are read when the launcher checks the PC. Copying the profile is explicit and includes no paths or machine identifiers.
+
 ## 1.0.1 — 2026-12-25
 
 Major CPU, scheduler, memory-path, and descriptor-table optimization update over v1.0.0 (zero visual changes, verified with day/night captures).

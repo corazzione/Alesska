@@ -2257,11 +2257,11 @@ impl Module {
         {
             self.contract_non_strict_fmad();
         }
+        let mut lmul_changed = false;
         if self.fast_fp && passes & (FOLD | DEAD) == (FOLD | DEAD) {
             if nextgen_codegen() && self.simplify_nextgen_idioms() {
                 self.drop_dead();
             }
-            let mut lmul_changed = false;
             for _ in 0..3 {
                 if !self.simplify_legacy_muls() {
                     break;
@@ -2269,24 +2269,28 @@ impl Module {
                 lmul_changed = true;
                 self.drop_dead();
             }
-            if lmul_changed && passes & GUARDS != 0 && !self.blocks.is_empty() {
-                let mut extra_guards = false;
-                for _ in 0..2 {
-                    if !self.remove_guarded_selects() {
-                        break;
-                    }
-                    extra_guards = true;
-                }
-                if extra_guards {
-                    self.simplify_select_trees();
-                }
-            }
         }
+        let mut guard_followup = lmul_changed;
         if passes & (FOLD | DEAD) == (FOLD | DEAD) {
             // Run after our explicit DXIL FMad pass. Driver contraction
             // under fast-math flags is still up to the driver.
             self.fold_scaled_integer_guards();
+            if self.fast_fp && self.fold_const_nonzero_legacy_muls() {
+                guard_followup = true;
+            }
             self.merge_linear_blocks();
+        }
+        if guard_followup && passes & GUARDS != 0 && !self.blocks.is_empty() {
+            let mut extra_guards = false;
+            for _ in 0..2 {
+                if !self.remove_guarded_selects() {
+                    break;
+                }
+                extra_guards = true;
+            }
+            if extra_guards {
+                self.simplify_select_trees();
+            }
         }
         if passes & WIDE != 0 {
             if Self::bindless_wide() && self.abi_wide() && passes & DEAD != 0 {
@@ -2670,6 +2674,7 @@ impl Module {
             }
         }
 
+        let has_shared = self.globals.iter().any(|g| g.space == 3);
         let mut to_narrow: Vec<(u32, u32)> = Vec::new();
         for (b, blk) in self.blocks.iter().enumerate() {
             let mut dirty = in_dirty[b];
@@ -2680,6 +2685,9 @@ impl Module {
                         if narrowed != 0 {
                             to_narrow.push((inst_idx, narrowed));
                         }
+                    } else if dirty && !has_shared && (mode & 6) != 0 && (mode & 8) != 0 {
+                        // Drop TGSM fence bit when no groupshared globals exist, keeping UAV fence.
+                        to_narrow.push((inst_idx, mode & !8));
                     }
                 } else if is_uav_write(inst_idx) {
                     dirty = true;
@@ -10548,19 +10556,6 @@ impl Module {
             }
         }
 
-        let match_oeq_zero = |m: &Module, v: V| -> Option<V> {
-            let &Op::Cmp(pred::OEQ, x, y) = m.op_of(v)? else {
-                return None;
-            };
-            if m.f32_value(y).map(f32::to_bits) == Some(0) {
-                Some(x)
-            } else if m.f32_value(x).map(f32::to_bits) == Some(0) {
-                Some(y)
-            } else {
-                None
-            }
-        };
-
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         let mut any_repl = false;
@@ -10587,7 +10582,8 @@ impl Module {
                 let b_fin = self.bounded(b_op, bdepth).is_some() || !self.may_be_non_finite(b_op, 4);
 
                 if let Some(&Op::Bin(Bin::Or, c1, c2)) = self.op_of(cond)
-                    && let (Some(x1), Some(x2)) = (match_oeq_zero(self, c1), match_oeq_zero(self, c2))
+                    && let (Some(x1), Some(x2)) =
+                        (self.match_oeq_pos_zero(c1), self.match_oeq_pos_zero(c2))
                     && ((x1 == a && x2 == b_op) || (x1 == b_op && x2 == a))
                 {
                     let (c_a, c_b) = if x1 == a { (c1, c2) } else { (c2, c1) };
@@ -10615,7 +10611,7 @@ impl Module {
                     continue;
                 }
 
-                if let Some(x) = match_oeq_zero(self, cond)
+                if let Some(x) = self.match_oeq_pos_zero(cond)
                     && (x == a || x == b_op)
                 {
                     let other_fin = if x == a { b_fin } else { a_fin };
@@ -10856,6 +10852,131 @@ impl Module {
         if let Some(repl) = replacements {
             self.rewrite_values(&repl);
         }
+    }
+
+    fn match_oeq_pos_zero(&self, v: V) -> Option<V> {
+        let &Op::Cmp(pred::OEQ, x, y) = self.op_of(v)? else {
+            return None;
+        };
+        if self.f32_value(y).map(f32::to_bits) == Some(0) {
+            Some(x)
+        } else if self.f32_value(x).map(f32::to_bits) == Some(0) {
+            Some(y)
+        } else {
+            None
+        }
+    }
+
+    /// Eliminates legacy zero-guard selects `select(x == +0.0, +0.0, c * x)`
+    /// (and the equivalent `or` form when `c == 0.0` is still present) when
+    /// `c` is a positive normal finite float constant (`c > 0.0`) and `fast_fp`
+    /// is enabled, even when `FAST_MUL_LEGACY` is off (e.g., NaN/Inf-safe AMD
+    /// profiles).
+    fn fold_const_nonzero_legacy_muls(&mut self) -> bool {
+        let mut protected = self.strict_fp_cone();
+        let reached = self.reached();
+        let mut sign_seeds: Vec<V> = self.class_inputs.clone();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in &blk.body {
+                match &self.insts[id as usize].op {
+                    Op::Cast(Cast::Bitcast, v) => sign_seeds.push(*v),
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name == "dx.op.legacyF32ToF16" =>
+                    {
+                        sign_seeds.extend(args.iter().copied());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !sign_seeds.is_empty() {
+            let mut work: Vec<u32> = Vec::new();
+            let mut seen_ptrs: Vec<V> = Vec::new();
+            let push_v = |v: V, prot: &mut [bool], w: &mut Vec<u32>| {
+                if let V::Inst(idx) = v
+                    && !prot[idx as usize]
+                {
+                    prot[idx as usize] = true;
+                    w.push(idx);
+                }
+            };
+            for &v in &sign_seeds {
+                push_v(v, &mut protected, &mut work);
+            }
+            while let Some(i) = work.pop() {
+                if let Op::Load(ptr) = self.insts[i as usize].op
+                    && !seen_ptrs.contains(&ptr)
+                {
+                    seen_ptrs.push(ptr);
+                    for blk in &self.blocks {
+                        for &st in &blk.body {
+                            if let Op::Store(dst, val) = self.insts[st as usize].op
+                                && dst == ptr
+                            {
+                                push_v(val, &mut protected, &mut work);
+                            }
+                        }
+                    }
+                }
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    push_v(v, &mut protected, &mut work);
+                });
+            }
+        }
+        let mut replacements: Option<Vec<Option<V>>> = None;
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in &blk.body {
+                if protected[id as usize] {
+                    continue;
+                }
+                let Op::Select(cond, zero, prod) = self.insts[id as usize].op else {
+                    continue;
+                };
+                if self.f32_value(zero).map(f32::to_bits) != Some(0) {
+                    continue;
+                }
+                let Some(&Op::Bin(Bin::Mul, a, b_op)) = self.op_of(prod) else {
+                    continue;
+                };
+                let is_pos_normal = |v: V| self.float_k(v).is_some_and(|c| c.is_normal() && c > 0.0);
+                let is_normal_scale = if let Some(x) = self.match_oeq_pos_zero(cond) {
+                    if x == a {
+                        is_pos_normal(b_op)
+                    } else if x == b_op {
+                        is_pos_normal(a)
+                    } else {
+                        continue;
+                    }
+                } else if let Some(&Op::Bin(Bin::Or, c1, c2)) = self.op_of(cond)
+                    && let (Some(x1), Some(x2)) =
+                        (self.match_oeq_pos_zero(c1), self.match_oeq_pos_zero(c2))
+                    && ((x1 == a && x2 == b_op) || (x1 == b_op && x2 == a))
+                {
+                    is_pos_normal(a) || is_pos_normal(b_op)
+                } else {
+                    continue;
+                };
+                if is_normal_scale {
+                    let repl = replacements.get_or_insert_with(|| vec![None; self.insts.len()]);
+                    repl[id as usize] = Some(prod);
+                }
+            }
+        }
+        if let Some(repl) = replacements {
+            self.blocks.iter_mut().for_each(|blk| {
+                blk.body.retain(|&i| repl[i as usize].is_none());
+            });
+            self.rewrite_values(&repl);
+            self.drop_dead();
+            return true;
+        }
+        false
     }
 
     /// Contracts single-use, same-block `fmul` + `fadd` (and `fmul` + `fsub` with

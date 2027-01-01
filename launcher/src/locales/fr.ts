@@ -1,6 +1,9 @@
 // Traduction française du lanceur Alesska.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Hardware profile": "Profil matériel",
+  "Copy profile": "Copier le profil",
+  "Hardware profile copied.": "Profil matériel copié.",
   "Simple": "Simple",
   "Settings menu key": "Touche des paramètres",
   "First-person key": "Touche de vue subjective",

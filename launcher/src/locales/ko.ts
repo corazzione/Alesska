@@ -1,6 +1,9 @@
 // Full Korean (ko) launcher translations for Alesska.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Hardware profile": "하드웨어 프로필",
+  "Copy profile": "프로필 복사",
+  "Hardware profile copied.": "하드웨어 프로필을 복사했습니다.",
   "Simple": "간단히",
   "Settings menu key": "설정 메뉴 키",
   "First-person key": "1인칭 시점 키",

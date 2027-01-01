@@ -5,13 +5,34 @@
   flex-wrap: wrap;
   gap: 10px;
 }
-.system-hardware {
-  display: grid;
-  grid-template-columns: 1.7fr repeat(3, minmax(0, 1fr)) 1.2fr;
-  padding: 16px 18px;
-  gap: 14px;
+.system-profile {
+  border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--raise);
+  padding: 18px;
+}
+.system-profile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.system-profile-kicker {
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .09em;
+  text-transform: uppercase;
+}
+.system-profile-head h2 { margin: 4px 0 0; font-size: 19px; }
+.system-hardware {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 14px 0 0;
+  gap: 16px 20px;
   overflow-wrap: anywhere;
 }
 .system-hardware dt {
@@ -80,7 +101,7 @@
 .system-page .runtime-row + #passed-checks { border-top: 1px solid var(--line); }
 .system-page .runtimes-dir { flex-wrap: wrap; }
 @media (max-width: 900px) {
-  .system-hardware { grid-template-columns: repeat(3, 1fr); }
+  .system-hardware { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 /* Reviewed PC Setup changes: restart tag, manual steps and the preview. */

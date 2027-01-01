@@ -1036,6 +1036,142 @@ pub(crate) fn writes_marked_into(
     Some(now)
 }
 
+/// Queries hardware `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` over `[start, end)`
+/// without ever installing guard pages (`None` when the range is a physical-page
+/// view or not write-watched). Records all kernel-reported dirty pages into
+/// [`JOURNALS`] and [`SUB_JOURNALS`] so overlapping readers never lose a write.
+///
+/// - `since == 0`: resets/arms the range and returns `Some(now)` with `out` empty
+///   (caller performs a full sync after this returns).
+/// - `since > 0`: fills `out` with coalesced dirty byte ranges `(lo, hi)` clamped
+///   to `[start, end)` written after `since`, using 4 KiB granularity whenever
+///   `SUB_JOURNALS` holds an exact single-interval mask and falling back
+///   conservatively to the whole 64 KiB page otherwise.
+pub(crate) fn query_dirty_ranges_4k(
+    start: usize,
+    end: usize,
+    since: u64,
+    out: &mut Vec<(usize, usize)>,
+) -> Option<u64> {
+    out.clear();
+    if start >= end {
+        return Some(ASKED.load(Ordering::Acquire));
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if known_view(first * PAGE) {
+        return None;
+    }
+    let ww = lock_write_watch(first * PAGE, last * PAGE);
+    let Some(pages) = query_write_watch_locked(first, last, 1) else {
+        drop(ww);
+        return None;
+    };
+    let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+    if since == 0 {
+        if !pages.is_empty() {
+            let _ = journal_record_and_read_marked(&pages, now, 0, 0, true, None);
+        }
+        drop(ww);
+        return Some(now);
+    }
+    thread_local! {
+        static NOTED_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let has_dirty = NOTED_SCRATCH.with(|cell| {
+        let mut noted = cell.borrow_mut();
+        noted.clear();
+        if pages.is_empty() {
+            drop(ww);
+            journal_read_range_into(first, last, None, &mut noted);
+        } else {
+            let fresh = journal_record_and_read_marked(&pages, now, first, last, true, None);
+            drop(ww);
+            noted.extend(fresh);
+        }
+        let mut any_dirty = false;
+        let mut any_earlier = false;
+        for &(_, ask) in noted.iter() {
+            if ask > since {
+                any_dirty = true;
+                if ask < now {
+                    any_earlier = true;
+                    break;
+                }
+            }
+        }
+        if !any_dirty {
+            return false;
+        }
+        let push_range = |out: &mut Vec<(usize, usize)>, lo: usize, hi: usize| {
+            let lo = lo.max(start);
+            let hi = hi.min(end);
+            if lo >= hi {
+                return;
+            }
+            if let Some(prev) = out.last_mut()
+                && prev.1 == lo
+            {
+                prev.1 = hi;
+            } else {
+                out.push((lo, hi));
+            }
+        };
+        let emit_mask = |out: &mut Vec<(usize, usize)>, page: usize, mask: u16| {
+            let page_base = page * PAGE;
+            if mask == u16::MAX {
+                push_range(out, page_base, page_base + PAGE);
+                return;
+            }
+            let mut m = mask;
+            while m != 0 {
+                let b0 = m.trailing_zeros() as usize;
+                let shifted = m >> b0;
+                let run = (!shifted).trailing_zeros().min((16 - b0) as u32) as usize;
+                let lo = page_base + b0 * KERNEL_PAGE;
+                let hi = page_base + (b0 + run) * KERNEL_PAGE;
+                push_range(out, lo, hi);
+                if b0 + run >= 16 {
+                    break;
+                }
+                m &= !(((1u16 << run) - 1) << b0);
+            }
+        };
+        // Fast path: no other reader dirtied pages in `(since, now)`, so
+        // `pages` already carries the exact sorted 4 KiB masks with zero
+        // `SUB_JOURNALS` lock or `subpages()` allocation.
+        if !any_earlier && !pages.is_empty() {
+            for &(page, mask) in &pages {
+                emit_mask(out, page, mask);
+            }
+            return true;
+        }
+        let subs = subpages(start, end);
+        let mut sub_idx = 0usize;
+        for &(page, ask) in noted.iter() {
+            if ask <= since {
+                continue;
+            }
+            while sub_idx < subs.len() && subs[sub_idx].0 < page {
+                sub_idx += 1;
+            }
+            let mask: u16 = if sub_idx < subs.len()
+                && subs[sub_idx].0 == page
+                && subs[sub_idx].1 == ask
+                && subs[sub_idx].2 <= since
+            {
+                subs[sub_idx].3
+            } else {
+                u16::MAX
+            };
+            emit_mask(out, page, mask);
+        }
+        true
+    });
+    let _ = has_dirty;
+    Some(now)
+}
+
 /// [`journal_read_range_marked`] into the caller's `out` (appended, not
 /// cleared) so ahead-covered refreshes reuse scratch instead of allocating.
 fn journal_read_range_into(

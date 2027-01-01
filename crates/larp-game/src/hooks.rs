@@ -1252,6 +1252,9 @@ pub struct Hooks {
     /// create the title's second batch of pipelines, and it ends by
     /// waiting for all its pipeline jobs (`shd_pso_jobs_wait_all`).
     pub render_phases_create: Option<Function>,
+    /// Where it wakes the workers of a pool of jobs, and what is read of a
+    /// pool there (`apps/larp` `job_cap`).
+    pub job_pools: Option<JobPools>,
     /// `frame_game_state_ingame_tick_q(state)`: one frame of the game in
     /// play, on the title's update thread, called by its state machine
     /// with the state object alone. It runs the tick's job graph (the pads
@@ -2329,6 +2332,23 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    job_pools: Some(JobPools {
+        // push r14; push rsi; push rdi; push rbp; push rbx; sub rsp, 20h.
+        wake: Function {
+            rva: 0x4DA_4240,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        rings: 0x8,
+        id: 0x10,
+        workers: 0x14,
+        top: 0x18,
+        running: 0x20,
+        helps: 0x30,
+        ring: 0x6008,
+        put: 0,
+        taken: 4,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2498,6 +2518,21 @@ pub struct Population {
     pub vehicle_density: Function,
     /// `CVehiclePopulation` parked/ambient vehicle density multiplier (leaf returning `f32` in `xmm0`).
     pub vehicle_parked_density: Function,
+}
+
+/// The title's pools of jobs, as `apps/larp` `job_cap` takes them to be.
+#[derive(Debug, Clone, Copy)]
+pub struct JobPools {
+    pub wake: Function,
+    pub rings: usize,
+    pub id: usize,
+    pub workers: usize,
+    pub top: usize,
+    pub running: usize,
+    pub helps: usize,
+    pub ring: usize,
+    pub put: usize,
+    pub taken: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.

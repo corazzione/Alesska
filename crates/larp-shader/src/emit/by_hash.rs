@@ -709,6 +709,10 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose LDS meetings (`lower::lds_meetings`: a console wave run as two host waves) also
+/// fence the writes to buffers (`Lower::meeting_mode`).
+const FENCED_MEETINGS: &[u64] = include!("by_hash/fenced_meetings.rs");
+
 /// Programs whose scalar buffer reads (`s_buffer_load_dword*`) of a table's SRV at an offset
 /// the code computes must stop at the title's view (`Lower::smem`): each such entry is taken
 /// as a slot alone (`HostShader::slot_views`), so the host binds a raw view with the title's
@@ -767,6 +771,8 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`FENCED_MEETINGS`].
+    pub fenced_meetings: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
     /// [`CUBE_ARRAYS`].
@@ -794,6 +800,7 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        fenced_meetings: FENCED_MEETINGS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h && cube_arrays_on()).map(|e| e.1),
         local_wave_body: LOCAL_WAVE_BODY
@@ -855,6 +862,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            fenced_meetings: false,
             bounded_scalar_reads: false,
             cube_array_sample: None,
             local_wave_body: None,
@@ -1057,7 +1065,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, cube_array_sample, local_wave_body, rounded_points,
+            fenced_meetings, bounded_scalar_reads, cube_array_sample, local_wave_body, rounded_points,
             submerged_volume_columns, uint_buffer,
         } = l;
         f.u64(4);
@@ -1097,6 +1105,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         if submerged_volume_columns {
             f.u64(16);
+        }
+        if fenced_meetings {
+            f.u64(17);
         }
         any = true;
     }
@@ -1348,7 +1359,7 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 18] = [
+        let tables: [(&str, Vec<u64>); 19] = [
             ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("LOCAL_WAVE_BODY", LOCAL_WAVE_BODY.iter().map(|e| e.0).collect()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
@@ -1364,6 +1375,7 @@ mod loops_open_tests {
             ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("FENCED_MEETINGS", FENCED_MEETINGS.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
@@ -1388,6 +1400,22 @@ mod loops_open_tests {
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+
+    #[test]
+    fn the_far_trees_programs_fence_their_meetings() {
+        let fenced = Lowering { fenced_meetings: true, ..Lowering::default() };
+        for h in [
+            0x1c4b_3c05_47e3_e6fa,
+            0x651c_3e09_4924_61e5,
+            0x038b_dace_6570_bb21,
+            0x508b_d37c_5156_bbe2,
+            0xa808_75c4_2562_d595,
+            0x6798_8243_e32a_d516,
+        ] {
+            assert_eq!(lowering_of(h), fenced, "{h:016x}");
+        }
+        assert_eq!(lowering_of(0x1c4b_3c05_47e3_e6fb), Lowering::default());
     }
 }
 

@@ -1,6 +1,9 @@
 // Full Japanese (ja) launcher translations for Alesska.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Hardware profile": "ハードウェア情報",
+  "Copy profile": "情報をコピー",
+  "Hardware profile copied.": "ハードウェア情報をコピーしました。",
   "Simple": "シンプル",
   "Settings menu key": "設定メニューのキー",
   "First-person key": "一人称視点のキー",

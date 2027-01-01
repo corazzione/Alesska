@@ -1,5 +1,8 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Hardware profile": "Профиль оборудования",
+  "Copy profile": "Копировать профиль",
+  "Hardware profile copied.": "Профиль оборудования скопирован.",
   "Simple": "Простая",
   "Settings menu key": "Клавиша меню настроек",
   "First-person key": "Клавиша вида от первого лица",

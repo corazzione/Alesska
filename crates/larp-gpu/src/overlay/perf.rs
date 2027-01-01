@@ -304,7 +304,12 @@ fn pc_prof_enabled() -> bool {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn sample_thread_pcs(stage: &str, frame: u64, tid: u32, prio: i32, start: usize, name: &str) {
+fn sample_threads_round_robin(
+    stage: &str,
+    frame: u64,
+    caller_tid: u32,
+    targets: Vec<(u32, i32, usize, String, f64)>,
+) {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -325,87 +330,190 @@ fn sample_thread_pcs(stage: &str, frame: u64, tid: u32, prio: i32, start: usize,
     }
 
     const CONTEXT_CONTROL_AMD64: u32 = 0x0010_0001;
-    // SAFETY: never suspend the calling thread; always pair SuspendThread with ResumeThread.
+    const TICKS: usize = 500;
+
+    let mut handles: Vec<(u32, i32, usize, String, f64, *mut c_void, Vec<usize>)> = Vec::with_capacity(targets.len());
+    // SAFETY: never suspend the calling thread; always pair SuspendThread with ResumeThread and close handles.
     unsafe {
-        if tid == GetCurrentThreadId() {
-            return;
-        }
-        let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, tid);
-        if h.is_null() {
-            return;
-        }
-        let mut rips = Vec::with_capacity(150);
-        for _ in 0..150 {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            if SuspendThread(h) == u32::MAX {
+        let me = GetCurrentThreadId();
+        for (tid, prio, start, name, pct) in targets {
+            if tid == me {
                 continue;
             }
-            let mut ctx = RawContext([0u8; 1232]);
-            ctx.0[0x30..0x34].copy_from_slice(&CONTEXT_CONTROL_AMD64.to_le_bytes());
-            let ok = GetThreadContext(h.cast(), &mut ctx);
-            let _ = ResumeThread(h);
-            if ok != 0 {
-                let rip = usize::from_le_bytes(ctx.0[0xF8..0x100].try_into().unwrap());
-                if rip != 0 {
-                    rips.push(rip);
+            let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, tid);
+            if !h.is_null() {
+                handles.push((tid, prio, start, name, pct, h, Vec::with_capacity(TICKS)));
+            }
+        }
+        if handles.is_empty() {
+            return;
+        }
+        for _ in 0..TICKS {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            for entry in &mut handles {
+                let h = entry.5;
+                if SuspendThread(h) == u32::MAX {
+                    continue;
+                }
+                let mut ctx = RawContext([0u8; 1232]);
+                ctx.0[0x30..0x34].copy_from_slice(&CONTEXT_CONTROL_AMD64.to_le_bytes());
+                let ok = GetThreadContext(h.cast(), &mut ctx);
+                let _ = ResumeThread(h);
+                if ok != 0 {
+                    let rip = usize::from_le_bytes(ctx.0[0xF8..0x100].try_into().unwrap());
+                    if rip != 0 {
+                        entry.6.push(rip);
+                    }
                 }
             }
         }
-        CloseHandle(h);
-        if rips.is_empty() {
-            return;
+        for entry in &handles {
+            CloseHandle(entry.5);
         }
-        let mut mod_counts: HashMap<String, usize> = HashMap::new();
-        let mut buckets: HashMap<(String, usize), usize> = HashMap::new();
-        for rip in rips.iter().copied() {
+
+        // Cache module base -> short name so we don't call GetModuleFileNameW 8,000 times.
+        let mut mod_names: HashMap<usize, String> = HashMap::new();
+        let mut resolve_rip = |rip: usize| -> (String, usize) {
             let mut hmod = std::ptr::null_mut();
-            let (mname, offset) = if GetModuleHandleExW(
+            if GetModuleHandleExW(
                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                 rip as *const u16,
                 &mut hmod,
             ) != 0
                 && !hmod.is_null()
             {
-                let mut wbuf = [0u16; 260];
-                let n = GetModuleFileNameW(hmod, wbuf.as_mut_ptr(), wbuf.len() as u32) as usize;
-                let full = String::from_utf16_lossy(&wbuf[..n.min(wbuf.len())]);
-                let base = full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string();
-                (base, (rip - (hmod as usize)) & !0x3f)
+                let base_addr = hmod as usize;
+                let short = mod_names.entry(base_addr).or_insert_with(|| {
+                    let mut wbuf = [0u16; 260];
+                    let n = GetModuleFileNameW(hmod, wbuf.as_mut_ptr(), wbuf.len() as u32) as usize;
+                    let full = String::from_utf16_lossy(&wbuf[..n.min(wbuf.len())]);
+                    let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+                    if base.starts_with("larp-image-") {
+                        "img".to_string()
+                    } else {
+                        base.to_string()
+                    }
+                });
+                (short.clone(), rip - base_addr)
             } else {
-                ("guest".to_string(), rip & !0x3f)
-            };
-            *mod_counts.entry(mname.clone()).or_insert(0) += 1;
-            *buckets.entry((mname, offset)).or_insert(0) += 1;
+                ("guest".to_string(), rip)
+            }
+        };
+
+        #[derive(Default)]
+        struct GroupAgg {
+            threads: usize,
+            total: usize,
+            active_non_wait: usize,
+            mods: HashMap<String, usize>,
+            buckets_64: HashMap<(String, usize), usize>,
+            img_pages_4k: HashMap<usize, usize>,
         }
-        let total = rips.len() as f64;
-        let mut mods: Vec<(String, usize)> = mod_counts.into_iter().collect();
-        mods.sort_by(|a, b| b.1.cmp(&a.1));
-        let mod_str = mods
-            .into_iter()
-            .take(6)
-            .map(|(m, c)| format!("{m}={:.1}%", c as f64 * 100.0 / total))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut top: Vec<((String, usize), usize)> = buckets.into_iter().collect();
-        top.sort_by(|a, b| b.1.cmp(&a.1));
-        let top_str = top
-            .into_iter()
-            .take(15)
-            .map(|((m, off), c)| format!("{m}+{off:#x}({c})"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        tracing::info!(
-            "pc_prof stage={} frame={} tid={} prio={} start={:#x} name={:?} samples={} modules=[{}] top=[{}]",
-            stage,
-            frame,
-            tid,
-            prio,
-            start,
-            name,
-            rips.len(),
-            mod_str,
-            top_str
-        );
+        let mut groups: HashMap<&'static str, GroupAgg> = HashMap::new();
+
+        for (tid, prio, start, name, pct, _, rips) in handles {
+            if rips.is_empty() {
+                continue;
+            }
+            let group_key: &'static str = if tid == caller_tid {
+                "render"
+            } else if name == "title-main" {
+                "title_main"
+            } else if name.starts_with("larp-list-") {
+                "larp_list"
+            } else if name.is_empty() && prio == 15 {
+                "title_audio"
+            } else if name.is_empty() {
+                "title_workers"
+            } else {
+                "other"
+            };
+            let agg = groups.entry(group_key).or_default();
+            agg.threads += 1;
+
+            let mut mod_counts: HashMap<String, usize> = HashMap::new();
+            let mut buckets: HashMap<(String, usize), usize> = HashMap::new();
+            for rip in rips.iter().copied() {
+                let (mname, rva) = resolve_rip(rip);
+                let b64 = rva & !0x3f;
+                *mod_counts.entry(mname.clone()).or_insert(0) += 1;
+                *buckets.entry((mname.clone(), b64)).or_insert(0) += 1;
+
+                agg.total += 1;
+                *agg.mods.entry(mname.clone()).or_insert(0) += 1;
+                if mname != "ntdll.dll" && mname != "win32u.dll" {
+                    agg.active_non_wait += 1;
+                    *agg.buckets_64.entry((mname.clone(), b64)).or_insert(0) += 1;
+                    if mname == "img" {
+                        *agg.img_pages_4k.entry(rva & !0xfff).or_insert(0) += 1;
+                    }
+                }
+            }
+            let total = rips.len() as f64;
+            let mut mods: Vec<(String, usize)> = mod_counts.into_iter().collect();
+            mods.sort_by(|a, b| b.1.cmp(&a.1));
+            let mod_str = mods
+                .into_iter()
+                .take(5)
+                .map(|(m, c)| format!("{m}={:.1}%", c as f64 * 100.0 / total))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut top: Vec<((String, usize), usize)> = buckets.into_iter().collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1));
+            let top_str = top
+                .into_iter()
+                .take(8)
+                .map(|((m, off), c)| format!("{m}+{off:#x}({c})"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            tracing::info!(
+                "pc_prof stage={} frame={} grp={} tid={} prio={} pct={:.1}% start={:#x} name={:?} n={} mods=[{}] top=[{}]",
+                stage, frame, group_key, tid, prio, pct, start, name, rips.len(), mod_str, top_str
+            );
+        }
+
+        for grp in ["title_workers", "title_main", "render", "larp_list", "title_audio"] {
+            let Some(agg) = groups.remove(grp) else { continue };
+            if agg.total == 0 {
+                continue;
+            }
+            let tot = agg.total as f64;
+            let mut mods: Vec<(String, usize)> = agg.mods.into_iter().collect();
+            mods.sort_by(|a, b| b.1.cmp(&a.1));
+            let mod_str = mods
+                .into_iter()
+                .take(6)
+                .map(|(m, c)| format!("{m}={:.1}%", c as f64 * 100.0 / tot))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut top64: Vec<((String, usize), usize)> = agg.buckets_64.into_iter().collect();
+            top64.sort_by(|a, b| b.1.cmp(&a.1));
+            let act = agg.active_non_wait.max(1) as f64;
+            let top64_str = top64
+                .into_iter()
+                .take(35)
+                .map(|((m, off), c)| format!("{m}+{off:#x}({c}/{:.1}%)", c as f64 * 100.0 / act))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut top4k: Vec<(usize, usize)> = agg.img_pages_4k.into_iter().collect();
+            top4k.sort_by(|a, b| b.1.cmp(&a.1));
+            let top4k_str = top4k
+                .into_iter()
+                .take(25)
+                .map(|(p, c)| format!("{p:#x}({c}/{:.1}%)", c as f64 * 100.0 / act))
+                .collect::<Vec<_>>()
+                .join(" ");
+            tracing::info!(
+                "pc_prof_agg stage={} frame={} grp={} threads={} total={} active={} mods=[{}] top64=[{}]",
+                stage, frame, grp, agg.threads, agg.total, agg.active_non_wait, mod_str, top64_str
+            );
+            if !top4k_str.is_empty() {
+                tracing::info!(
+                    "pc_prof_4k stage={} frame={} grp={} active={} pages=[{}]",
+                    stage, frame, grp, agg.active_non_wait, top4k_str
+                );
+            }
+        }
     }
 }
 
@@ -509,33 +617,47 @@ pub(crate) fn thread_prof_line() {
             })
             .collect();
         deltas.sort_by(|a, b| b.1.total_cmp(&a.1));
-        deltas.truncate(12);
         if deltas.is_empty() {
             return;
         }
         let caller_tid = unsafe { GetCurrentThreadId() };
-        let mut pc_targets: Vec<(u32, i32, usize, String)> = Vec::with_capacity(5);
-        let mut picked_list = false;
+        let mut pc_targets: Vec<(u32, i32, usize, String, f64)> = Vec::with_capacity(24);
+        let mut picked_list = 0usize;
+        let mut picked_workers = 0usize;
+        let mut picked_caller = false;
+        let mut picked_main = false;
         let mut out = String::new();
-        for (i, (tid, pct)) in deltas.into_iter().enumerate() {
-            if i > 0 {
-                out.push_str(" | ");
-            }
+        for (i, (tid, pct)) in deltas.iter().copied().enumerate() {
             let (name, prio, start) = thread_label(tid);
-            if i < 4 {
-                if name.starts_with("larp-list-") {
-                    picked_list = true;
-                }
-                pc_targets.push((tid, prio, start, name.clone()));
-            } else if !picked_list && name.starts_with("larp-list-") && pc_targets.len() < 5 {
-                picked_list = true;
-                pc_targets.push((tid, prio, start, name.clone()));
+            let is_caller = tid == caller_tid;
+            let is_main = name == "title-main";
+            let is_list = name.starts_with("larp-list-");
+            let is_worker = name.is_empty() && !is_caller && prio != 15;
+            if is_caller && !picked_caller {
+                picked_caller = true;
+                pc_targets.push((tid, prio, start, name.clone(), pct));
+            } else if is_main && !picked_main {
+                picked_main = true;
+                pc_targets.push((tid, prio, start, name.clone(), pct));
+            } else if is_worker && picked_workers < 14 && pct >= 2.0 {
+                picked_workers += 1;
+                pc_targets.push((tid, prio, start, name.clone(), pct));
+            } else if is_list && picked_list < 2 && pct >= 5.0 {
+                picked_list += 1;
+                pc_targets.push((tid, prio, start, name.clone(), pct));
             }
-            use std::fmt::Write;
-            if name.is_empty() {
-                let _ = write!(out, "#{} tid={} prio={} start={:#x} pct={:.1}%", i + 1, tid, prio, start, pct);
-            } else {
-                let _ = write!(out, "#{} tid={} prio={} name={:?} pct={:.1}%", i + 1, tid, prio, name, pct);
+            if i < 18 {
+                if i > 0 {
+                    out.push_str(" | ");
+                }
+                use std::fmt::Write;
+                if name.is_empty() {
+                    let _ = write!(out, "#{} tid={} prio={} start={:#x} pct={:.1}%", i + 1, tid, prio, start, pct);
+                } else {
+                    let _ = write!(out, "#{} tid={} prio={} name={:?} pct={:.1}%", i + 1, tid, prio, name, pct);
+                }
+            } else if picked_caller && picked_main && picked_workers >= 14 && picked_list >= 2 {
+                break;
             }
         }
         tracing::info!(
@@ -563,9 +685,7 @@ pub(crate) fn thread_prof_line() {
                 let _ = std::thread::Builder::new()
                     .name("larp-pc-prof".into())
                     .spawn(move || {
-                        for (tid, prio, start, name) in pc_targets {
-                            sample_thread_pcs(stage, cur_frame, tid, prio, start, &name);
-                        }
+                        sample_threads_round_robin(stage, cur_frame, caller_tid, pc_targets);
                     });
             }
         }

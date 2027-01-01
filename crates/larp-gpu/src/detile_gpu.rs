@@ -18,7 +18,7 @@ cbuffer Params : register(b0) {
 };
 ByteAddressBuffer tiled : register(t0);
 RWByteAddressBuffer out_bytes : register(u0);
-[numthreads(64, 1, 1)]
+[numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint x = id.x, y = id.y;
     if (x >= width || y >= height) return;
@@ -555,7 +555,11 @@ unsafe fn dispatch(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
             2,
             prepared.output.GetGPUVirtualAddress() + prepared.footprint.Offset,
         );
-        list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
+        list.Dispatch(
+            prepared.params[0].div_ceil(8),
+            prepared.params[1].div_ceil(8),
+            1,
+        );
     }
 }
 
@@ -567,7 +571,7 @@ pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
         return false;
     };
     d.dimension == Dimension::Tex2d
-        && d.depth == 1
+        && d.depth >= 1
         && !layout.thick
         && d.samples == 1
         && d.block == 4

@@ -5,7 +5,10 @@
 use super::super::{bitcode::V, by_hash, lower};
 use std::sync::OnceLock;
 
-const RDNA2_PROGRAM: u64 = 0x3e28_ebd6_128b_d351;
+const RDNA2_PROGRAMS: [u64; 2] = [
+    0x3e28_ebd6_128b_d351, // projected decals
+    0x3e7c_51f5_a390_d0f0, // indirect lighting (larpcity #847)
+];
 
 struct Policy {
     include_default: bool,
@@ -19,7 +22,7 @@ impl Policy {
         let mut include_default = false;
         match value.as_str() {
             "off" | "0" | "none" | "false" | "no" => {}
-            "on" | "1" | "true" | "yes" => hashes.push(RDNA2_PROGRAM),
+            "on" | "1" | "true" | "yes" => hashes.extend_from_slice(&RDNA2_PROGRAMS),
             list => {
                 for item in list.split(',').map(str::trim) {
                     if item == "default" {
@@ -46,7 +49,7 @@ impl Policy {
 
     fn applies(&self, hash: u64, amd: bool, rdna2: bool) -> bool {
         hash != 0
-            && ((self.include_default && hash == RDNA2_PROGRAM && amd && rdna2)
+            && ((self.include_default && RDNA2_PROGRAMS.contains(&hash) && amd && rdna2)
                 || self.hashes.contains(&hash))
     }
 }
@@ -69,39 +72,48 @@ pub(super) fn for_index(index: V, per_lane: bool) -> bool {
 mod tests {
     use super::*;
 
-    const OTHER: u64 = 0x3e7c_51f5_a390_d0f0;
+    const DECALS: u64 = RDNA2_PROGRAMS[0];
+    const LIGHTING: u64 = RDNA2_PROGRAMS[1];
+    const OTHER: u64 = 0x3592_426e_3e91_42d8;
 
     #[test]
     fn constant_indices_and_explicit_lane_flags_are_preserved() {
-        let _guard = by_hash::enter_hash(RDNA2_PROGRAM);
-        assert!(!for_index(V::Const(0), false));
-        assert!(for_index(V::Const(0), true));
-        assert!(for_index(V::Inst(0), true));
+        for program in RDNA2_PROGRAMS {
+            let _guard = by_hash::enter_hash(program);
+            assert!(!for_index(V::Const(0), false));
+            assert!(for_index(V::Const(0), true));
+            assert!(for_index(V::Inst(0), true));
+        }
     }
 
     #[test]
-    fn defaults_are_specific_to_one_program_and_generation() {
+    fn defaults_are_specific_to_rdna2_programs_and_generation() {
         for value in ["", " Default ", "all", "3e28ebd6", "invalid"] {
             let policy = Policy::parse(value);
-            assert!(policy.applies(RDNA2_PROGRAM, true, true));
+            for program in RDNA2_PROGRAMS {
+                assert!(policy.applies(program, true, true));
+                assert!(!policy.applies(program, true, false));
+                assert!(!policy.applies(program, false, true));
+            }
             assert!(!policy.applies(OTHER, true, true));
-            assert!(!policy.applies(RDNA2_PROGRAM, true, false));
-            assert!(!policy.applies(RDNA2_PROGRAM, false, true));
         }
     }
 
     #[test]
     fn explicit_programs_replace_or_extend_the_default() {
-        assert!(!Policy::parse("OFF").applies(RDNA2_PROGRAM, true, true));
+        assert!(!Policy::parse("OFF").applies(DECALS, true, true));
+        assert!(!Policy::parse("OFF").applies(LIGHTING, true, true));
         let forced = Policy::parse("1");
-        assert!(forced.applies(RDNA2_PROGRAM, false, false));
+        assert!(forced.applies(DECALS, false, false));
+        assert!(forced.applies(LIGHTING, false, false));
         assert!(!forced.applies(OTHER, true, true));
-        let one = Policy::parse("0X3E7C51F5A390D0F0, garbage");
+        let one = Policy::parse("0X3592426E3E9142D8, garbage");
         assert!(one.applies(OTHER, false, false));
-        assert!(!one.applies(RDNA2_PROGRAM, true, true));
-        let both = Policy::parse("default, 3e7c51f5a390d0f0, 0000000000000000");
-        assert!(both.applies(RDNA2_PROGRAM, true, true));
-        assert!(!both.applies(RDNA2_PROGRAM, false, false));
+        assert!(!one.applies(DECALS, true, true));
+        let both = Policy::parse("default, 3592426e3e9142d8, 0000000000000000");
+        assert!(both.applies(DECALS, true, true));
+        assert!(both.applies(LIGHTING, true, true));
+        assert!(!both.applies(DECALS, false, false));
         assert!(both.applies(OTHER, true, false));
         assert!(!both.applies(0, true, true));
     }

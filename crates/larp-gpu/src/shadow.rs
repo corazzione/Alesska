@@ -4863,6 +4863,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
 /// with their copies, which the lists and uploads that hold them keep
 /// alive.
 pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
+    object.clear_shadow();
     let start = object.start as u64;
     let gone: Vec<Arc<Shadow>> = {
         let mut map = buffers_mut();
@@ -4889,16 +4890,24 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
 /// the next submission ([`owned_sends`]); before its first use nothing
 /// does (that use reads title memory).
 pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
-    let start = object.start as u64;
-    let shadow = {
-        let map = buffers();
-        map.range((start, 0)..)
-            .take_while(|(key, _)| key.0 == start)
-            .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
-            .and_then(|(_, e)| e.shadow.as_ref())
-            .filter(|s| s.uploaded.is_some())
-            .cloned()
-    };
+    let shadow = object
+        .cached_shadow()
+        .filter(|s| s.uploaded.is_some())
+        .or_else(|| {
+            let start = object.start as u64;
+            let map = buffers();
+            let found = map
+                .range((start, 0)..)
+                .take_while(|(key, _)| key.0 == start)
+                .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
+                .and_then(|(_, e)| e.shadow.as_ref())
+                .filter(|s| s.uploaded.is_some())
+                .cloned();
+            if let Some(ref s) = found {
+                object.set_shadow(s);
+            }
+            found
+        });
     match shadow {
         Some(shadow) => {
             owned_upload(shadow, Upload::Written);
@@ -5385,11 +5394,52 @@ mod unchanged {
         COUNTS[at].fetch_add(n, Relaxed);
     }
 
+    /// Whether direct in-place closes (`LARP_OBJECT_DIRECT=1`) skip writes
+    /// whose bytes match the copy's newest write (default ON; `=0` disables).
+    pub(super) fn direct_on() -> bool {
+        #[cfg(test)]
+        if tests::FORCED.with(|f| f.get()) {
+            return true;
+        }
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = !matches!(
+                std::env::var("LARP_OBJECT_DIRECT_SKIP_UNCHANGED")
+                    .ok()
+                    .as_deref()
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("0" | "off" | "false" | "no")
+            );
+            tracing::info!(
+                on,
+                "buffer objects: skip unchanged direct writes in place (LARP_OBJECT_DIRECT_SKIP_UNCHANGED)"
+            );
+            on
+        })
+    }
+
     /// How the close of `shadow`, an upload copied with the lock let go,
     /// takes its bytes.
     pub(super) fn look(shadow: &Shadow) -> Look {
         match &shadow.uploaded {
             Some(object) if on() && object.in_class() && shadow.object_direct.is_none() && shadow.readback.is_none() => {
+                let look = shadow.sent.look();
+                if look == Look::Learn {
+                    count(LEARNED, 1);
+                    count(HASHED_BYTES, shadow.len);
+                }
+                look
+            }
+            _ => Look::Plain,
+        }
+    }
+
+    /// How a direct in-place close of `shadow` (`LARP_OBJECT_DIRECT=1`) takes
+    /// its bytes.
+    pub(super) fn look_direct(shadow: &Shadow) -> Look {
+        match &shadow.uploaded {
+            Some(object) if direct_on() && object.in_class() && shadow.object_direct.is_some() && shadow.readback.is_none() => {
                 let look = shadow.sent.look();
                 if look == Look::Learn {
                     count(LEARNED, 1);
@@ -5427,7 +5477,7 @@ mod unchanged {
 
     /// With the frame line, when in use.
     pub(super) fn line(frames: f64) {
-        if !super::copy_off_lock() || !on() {
+        if !(super::copy_off_lock() && on()) && !(crate::bufobj::direct_wanted() && direct_on()) {
             return;
         }
         let c: [u64; 5] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
@@ -5881,14 +5931,32 @@ fn first_sends(
 /// in place under the lock).
 fn owned_upload(shadow: Arc<Shadow>, why: Upload) {
     // `LARP_OBJECT_DIRECT`: a close's bytes written in place where the marks
-    // allow it (falls through to the queued upload otherwise).
-    if matches!(why, Upload::Written)
-        && shadow.object_direct.is_some()
-        && let Some(write) = objdirect::begin(&shadow, crate::bufobj::Sent::Close)
-    {
-        write.finish();
-        return;
-    }
+    // allow it (falls through to the queued upload otherwise). Hold
+    // `shadow.closing` across the adaptive unchanged check and write (or
+    // queued fallback) so `shadow.sent` cuts and hashes stay strictly ordered.
+    let _direct_closing = if matches!(why, Upload::Written) && shadow.object_direct.is_some() {
+        let closing = shadow.closing.lock().unwrap_or_else(|e| e.into_inner());
+        let look = if objdirect::uses_watch(&shadow) {
+            unchanged::Look::Plain
+        } else {
+            let look = unchanged::look_direct(&shadow);
+            if matches!(look, unchanged::Look::Probe) && unchanged::same(&shadow) {
+                return;
+            }
+            look
+        };
+        if let Some(write) = objdirect::begin(&shadow, crate::bufobj::Sent::Close) {
+            let cut = shadow.sent.cut();
+            let hashed = matches!(look, unchanged::Look::Learn);
+            if let Some(hash) = write.finish_hashed(hashed) {
+                shadow.sent.carried(cut, hash);
+            }
+            return;
+        }
+        Some(closing)
+    } else {
+        None
+    };
     if matches!(why, Upload::Written) && shadow.object_direct.is_none() && shadow.readback.is_none() && copy_off_lock() {
         return close_off_lock(&shadow, why);
     }
@@ -5897,7 +5965,7 @@ fn owned_upload(shadow: Arc<Shadow>, why: Upload) {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
-                owned_upload_held(sends, piece, shadow, why);
+                owned_upload_held(sends, piece, Arc::clone(&shadow), why);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
@@ -6059,8 +6127,13 @@ fn fill(shadow: &Shadow, why: Upload, into: &mut [u8], hashed: bool) -> Option<u
                 Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
             };
             // A post-cut fallback can race a reserved first write. Wait for
-            // its stores to drain before taking a later snapshot.
-            let _writing = shadow.object_direct.as_deref().map(objdirect::Direct::lock);
+            // its stores to drain before taking a later snapshot, and reset
+            // write-watch tracking since this queued upload will overwrite VRAM.
+            let _writing = shadow.object_direct.as_deref().map(|d| {
+                let mut guard = d.lock();
+                guard.invalidate_watch();
+                guard
+            });
             write_object_hashed(object, why, into, hashed)
         }
         None => {
@@ -6941,6 +7014,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
             };
             if let Some(object) = &copy.uploaded {
                 object.first_use();
+                object.set_shadow(copy);
             }
             if let Some(rb) = &copy.readback {
                 rb.copy_made(copy);

@@ -569,11 +569,8 @@ static POOL: Mutex<Pool> = Mutex::new(Pool::new());
 pub(crate) fn trim_read_pool() {
     trim_read_pool_in(&POOL, |at, cap| {
         crate::ram::gave(crate::ram::Source::ReadBuffers, cap as u64);
-        let layout =
-            std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
-        // SAFETY: for_read allocated this class with exactly this layout.
-        // Only the last Memory owner returns it, and it is out of POOL now.
-        unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+        // SAFETY: only the last Memory owner returns it, and it is out of POOL now.
+        unsafe { release_read_block(at as *mut u8, cap, true) };
     });
 }
 
@@ -615,6 +612,55 @@ fn read_pool() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_MIPS_READ_POOL", "pooled mip read buffers")
 }
 
+/// Uses demand-zero `VirtualAlloc` pages on misses for classes >= 256 KiB so
+/// the render thread does not stall memset-zeroing large new mip buffers
+/// (default on; `LARP_MIPS_DEMAND_ZERO=0` restores `alloc_zeroed`).
+fn demand_zero(cap: usize) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cap >= 256 * 1024
+        && *ENABLED.get_or_init(|| {
+            !matches!(
+                std::env::var("LARP_MIPS_DEMAND_ZERO").ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+                Some("0" | "off" | "false" | "no")
+            )
+        })
+}
+
+fn fresh_read_block(cap: usize) -> *mut u8 {
+    if demand_zero(cap) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        // SAFETY: new private range, nonzero size, page-aligned and demand-zeroed by OS.
+        return unsafe {
+            VirtualAlloc(std::ptr::null(), cap, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast()
+        };
+    }
+    let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+    // SAFETY: nonzero size class, correctly aligned.
+    let at = unsafe { std::alloc::alloc_zeroed(layout) };
+    if at.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    at
+}
+
+unsafe fn release_read_block(at: *mut u8, cap: usize, pooled: bool) {
+    if pooled && demand_zero(cap) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: base pointer from VirtualAlloc in fresh_read_block, released as a whole.
+        let ok = unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
+        if ok == 0 {
+            let error = std::io::Error::last_os_error();
+            tracing::error!(%error, cap, "mips: failed to release a pooled read buffer");
+        }
+        return;
+    }
+    let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a buffer's layout");
+    // SAFETY: heap path allocated with this exact layout.
+    unsafe { std::alloc::dealloc(at, layout) };
+}
+
 impl Memory {
     /// `len` bytes (not 0) for a read: a pooled block ([`read_pool`]) or
     /// zeroed bytes of their own. Call with no lock of this module's held.
@@ -630,11 +676,9 @@ impl Memory {
                 }
                 None => {
                     POOL_MISSES.fetch_add(1, Relaxed);
-                    let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
-                    // SAFETY: a layout of non-zero size.
-                    let at = unsafe { std::alloc::alloc_zeroed(layout) };
+                    let at = fresh_read_block(cap);
                     if at.is_null() {
-                        std::alloc::handle_alloc_error(layout);
+                        return Memory::zeroed(len);
                     }
                     at
                 }
@@ -684,10 +728,8 @@ impl Drop for Memory {
         {
             return;
         }
-        let layout = std::alloc::Layout::from_size_align(self.cap, MEMORY_ALIGN).expect("a buffer's layout");
-        // SAFETY: the block `for_read` or `zeroed` allocated with this layout,
-        // freed only here.
-        unsafe { std::alloc::dealloc(self.at, layout) };
+        // SAFETY: the block `for_read` or `zeroed` allocated, freed only here.
+        unsafe { release_read_block(self.at, self.cap, self.pooled) };
     }
 }
 
@@ -777,6 +819,7 @@ unsafe impl Send for Op {}
 
 struct Operations {
     ops: Vec<Op>,
+    spare: Vec<Op>,
     // Parallel to just the loaded Shows, in the same critical section.
     // The host passes only handles back to sent(). Never reconstruct the
     // submitted destination from a possibly newer Record::shown.
@@ -799,6 +842,7 @@ impl Operations {
 
 static OPS: Mutex<Operations> = Mutex::new(Operations {
     ops: Vec::new(),
+    spare: Vec::new(),
     loaded: VecDeque::new(),
     queued: 0,
 });
@@ -818,7 +862,18 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 pub(crate) fn take() -> Vec<Op> {
     let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
     TAKEN.store(q.queued, Relaxed);
-    std::mem::take(&mut q.ops)
+    let Operations { ops, spare, .. } = &mut *q;
+    std::mem::swap(ops, spare);
+    std::mem::take(spare)
+}
+
+/// Recycles the drained operations' allocation for a later submission.
+pub(crate) fn recycle(mut ops: Vec<Op>) {
+    ops.clear();
+    let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if q.spare.capacity() < ops.capacity() {
+        q.spare = ops;
+    }
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -3027,9 +3082,9 @@ fn kept_budget(figures: Option<crate::cardmem::Figures>, cap: Option<u64>) -> Op
     Some((kept_limit(target, cap), asked))
 }
 
-/// An explicit launch limit takes precedence over the target-based ceiling.
-fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+/// An explicit launch limit takes precedence over the default ceiling.
+fn kept_limit(_target: u64, cap: Option<u64>) -> u64 {
+    cap.unwrap_or(128 << 20)
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -5355,7 +5410,7 @@ mod kept_limit_tests {
 
         assert_eq!((base >> 20, target >> 20), (6965, 6517));
         assert_eq!((f.used + f.reserve() - target) >> 20, 330);
-        assert_eq!(default, Some((base / 24, 0)));
+        assert_eq!(default, Some((128 << 20, 0)));
         assert_eq!(capped, Some((512 << 20, 0)));
         // At the base target, existing heap holes covering the reserve suffice.
         let (_, asked) = in_reserve.unwrap();
@@ -5389,6 +5444,13 @@ mod kept_limit_tests {
                 assert_eq!(result, Some((kept_limit(f.target(), cap), asked)));
             }
         }
+    }
+
+    #[test]
+    fn default_kept_mip_ceiling_is_128_mib_and_explicit_limits_still_win() {
+        assert_eq!(kept_limit(16 << 30, None), 128 << 20);
+        assert_eq!(kept_limit(3 << 30, None), 128 << 20);
+        assert_eq!(kept_limit(16 << 30, Some(256 << 20)), 256 << 20);
     }
 
     #[test]
@@ -5555,7 +5617,7 @@ mod kept_limit_tests {
     }
 
     #[test]
-    fn overflowing_mib_caps_use_auto_instead_of_wrapping_to_small_limits() {
+    fn overflowing_mib_caps_use_the_default_instead_of_wrapping_to_small_limits() {
         let max = u64::MAX >> 20;
         assert_eq!(super::parse_kept_cap("0"), Some(0));
         assert_eq!(super::parse_kept_cap(" 512 "), Some(512 << 20));
@@ -5563,15 +5625,15 @@ mod kept_limit_tests {
         for mib in [max + 1, max + 2, u64::MAX] {
             let cap = super::parse_kept_cap(&mib.to_string());
             assert_eq!(cap, None);
-            assert_eq!(kept_limit(12 << 30, cap), 512 << 20);
+            assert_eq!(kept_limit(12 << 30, cap), 128 << 20);
         }
     }
 
     #[test]
-    fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
+    fn the_mip_ceiling_defaults_to_128_mib_and_honours_explicit_limits() {
         assert_eq!(kept_limit(0, None), 128 << 20);
-        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
-        assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
+        assert_eq!(kept_limit(7680 << 20, None), 128 << 20);
+        assert_eq!(kept_limit(u64::MAX, None), 128 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
     }

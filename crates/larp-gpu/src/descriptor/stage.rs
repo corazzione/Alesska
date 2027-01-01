@@ -1596,6 +1596,12 @@ fn end_places(named: &mut Named, places: impl IntoIterator<Item = u64>) {
 const SHARDS: usize = 64;
 type Map<T> = HashMap<u64, T, BuildHasherDefault<KeyHasher>>;
 static SHARED: [RwLock<Option<Map<Arc<Kept>>>>; SHARDS] = [const { RwLock::new(None) }; SHARDS];
+/// Cross-thread index of live per-frame fallback views (`key -> (set_serial, slot)`).
+/// Stores only `(serial, slot)` (never retains an `Arc<FrameSet>` or `Arc<Framed>`),
+/// validated lock-free against `heap.owner[slot] == serial` under the caller's `Live`
+/// guard just like `take_carried`. Invalidated immediately when `changed()` or
+/// `FrameSet::drop` clears `heap.owner[slot]`, and pruned in `sweep()`.
+static SHARED_FRAMED: [RwLock<Option<Map<(u64, u32)>>>; SHARDS] = [const { RwLock::new(None) }; SHARDS];
 /// The views of [`SHARED`] with a range: by the record's words, with the
 /// view. A view is put here and taken out with its map locked, where it is
 /// put into and taken out of the map (the map's lock first, then this one;
@@ -1609,11 +1615,21 @@ fn unranged(key: u64) -> Option<Arc<Kept>> {
     RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(key)
 }
 
-/// The map of [`SHARED`] the record `key` is in.
-fn shard(key: u64) -> &'static RwLock<Option<Map<Arc<Kept>>>> {
+#[inline]
+fn shard_index(key: u64) -> usize {
     let mut h = KeyHasher::default();
     h.write_u64(key);
-    &SHARED[(h.finish() >> 40) as usize % SHARDS]
+    (h.finish() >> 40) as usize % SHARDS
+}
+
+/// The map of [`SHARED`] the record `key` is in.
+fn shard(key: u64) -> &'static RwLock<Option<Map<Arc<Kept>>>> {
+    &SHARED[shard_index(key)]
+}
+
+/// The map of [`SHARED_FRAMED`] the record `key` is in.
+fn framed_shard(key: u64) -> &'static RwLock<Option<Map<(u64, u32)>>> {
+    &SHARED_FRAMED[shard_index(key)]
 }
 
 /// Diagnostics: where the memory `[start, end)` of a placed buffer view
@@ -2657,7 +2673,23 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
         }
     }
     let framed = if generation >> KIND_SHIFT == PLACED {
-        with_mine(|m| {
+        // Fast path: reuse a live per-frame fallback view made on any thread
+        // (or on a recent retained FrameSet) without taking `MINE` or calling
+        // `CreateShaderResourceView` again.
+        if let Some(heap) = heap() {
+            let sf = framed_shard(key).read().unwrap_or_else(|e| e.into_inner());
+            if let Some(&(serial, slot)) = sf.as_ref().and_then(|m| m.get(&key))
+                && heap.owner.get(slot as usize).is_some_and(|o| o.load(Acquire) == serial)
+            {
+                let ptr = heap.framed[slot as usize].load(Acquire).cast_const();
+                if !ptr.is_null() && live_ref(ptr).slot == slot {
+                    count(N::FallbackFound);
+                    return Got::Staged(Taken::framed(ptr, Found::Fallback, false));
+                }
+            }
+        }
+        let mut publish: Option<(u64, u32)> = None;
+        let out = with_mine(|m| {
             m.begin();
             let address = super::placed_address(i, generation)?;
             if !within(&m.heap, address, address + 1) {
@@ -2683,13 +2715,23 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
             Some(match m.frame(heap, view, range) {
                 Ok((framed, _)) => {
                     count(N::FallbackMade);
+                    let slot = framed.slot;
+                    let serial = m.set.serial;
+                    if heap.owner[slot as usize].load(Acquire) == serial {
+                        publish = Some((serial, slot));
+                    }
                     let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
                     m.fallback.insert(key, framed);
                     Got::Staged(taken)
                 }
                 Err(got) => got,
             })
-        })
+        });
+        if let Some((serial, slot)) = publish {
+            let mut sf = framed_shard(key).write().unwrap_or_else(|e| e.into_inner());
+            sf.get_or_insert_with(Map::default).insert(key, (serial, slot));
+        }
+        out
     } else {
         None
     };
@@ -3374,6 +3416,16 @@ pub(crate) fn sweep() {
         // Out of their map and its index, they end (batched into one `ORDER` lock below).
         ended.extend(gone.into_iter().map(Ended::Kept));
         drop(unindexed);
+        if let Some(heap) = heap() {
+            let mut sf = SHARED_FRAMED[i].write().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = sf.as_mut()
+                && !map.is_empty()
+            {
+                map.retain(|_, &mut (serial, slot)| {
+                    heap.owner.get(slot as usize).is_some_and(|o| o.load(Relaxed) == serial)
+                });
+            }
+        }
     }
     retire_all(ended);
     if !sweep.visits(0) {

@@ -1,4 +1,7 @@
 export default {
+  "Hardware profile": "Profil sprzętowy",
+  "Copy profile": "Kopiuj profil",
+  "Hardware profile copied.": "Profil sprzętowy skopiowany.",
   "Simple": "Prosty",
   "Settings menu key": "Klawisz ustawień",
   "First-person key": "Klawisz widoku FPP",

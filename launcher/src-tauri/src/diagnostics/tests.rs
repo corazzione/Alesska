@@ -94,7 +94,7 @@ fn memory_report_lists_layout_and_each_module() {
         ),
         "{text}",
     );
-    assert!(text.contains("8192 MiB | 2667 MT/s | DDR4\nLogical cores: 8\n"), "{text}");
+    assert!(text.contains("8192 MiB | 2667 MT/s | DDR4\nCPU: AMD Ryzen 9 5900X 12-Core Processor\nLogical cores: 8\n"), "{text}");
 }
 
 #[test]
