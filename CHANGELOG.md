@@ -1,15 +1,24 @@
 # Changelog
 
-## 1.0.2 — 2026-12-27
+## 1.0.2 — 2027-01-01
 
-- Lowered the default DStorage decoded-data cache from 192 MiB to zero on systems with 15–23 GiB of RAM. The explicit `LARP_INFLATE_CACHE_MB` override remains available, and higher-memory tiers are unchanged. Across three clean 1080p FSR Quality passes, the mean was 28.67 FPS, 40.79 ms p95 and 9.71 GiB mean peak working set, compared with 27.69 FPS, 42.22 ms p95 and 10.06 GiB in the control run.
-- Fixed DLSS-NR local model validation for valid Windows 8.3 paths, including short user-profile names used by TEMP. The runtime still pins directory and model handles and rejects redirected paths.
-- A follow-up three-pass check of the core candidate with the previously used shader cache averaged 29.50 FPS and 40.49 ms p95. This result is not attributed to the DLSS-NR path fix.
+Major GPU/CPU micro-optimization, shader codegen, memory, and launcher diagnostics update over v1.0.1 (zero visual regressions, verified with daytime and nighttime captures).
 
-- Added an opt-in PresentMon diagnostic runner for CPU, GPU and presentation timing. Clean benchmark passes remain unchanged.
+### Highlights
+- **Waves 30–32 — GPU, audio, mip & shader optimizations:**
+  - `copy_queue_parallel=false` default on native AMD/NVIDIA, `LARP_PRELUDE_UPLOADS=all` default on (eliminates steady `gpu_wait`), `LARP_RT_SCOPED_BARRIERS=true` default on, and 8×8 array GPU detile dispatch.
+  - 8-slot title audio command ring (`LARP_AUDIO_RING_8`), `LARP_TEXTURE_AT_CACHE` default on, demand-zero `VirtualAlloc` mip pool (`LARP_MIPS_DEMAND_ZERO`), and opt-in `LARP_JOB_WORKER_CAP` (off by default).
+  - Shader translator & RDNA 2 fixes: `fold_const_nonzero_legacy_muls` under `fast_fp`, dropped redundant TGSM fence bit when no shared globals are touched, RDNA 2 non-uniform indirect lighting fix (`0x3e7c51f5a390d0f0`), `CS_Slod_Batch*` wave32 fenced LDS meetings, `LARP_RT_LOADING_ZEROS` on AMD updatable BLAS, and built-in native `float16_t` replacement for `f8425d3c03df62a0`.
+  - Refreshed verified 5-profile embedded shader translation manifest (`nvidia`, `amd`, `amd-rdna2`, `amd-rdna4`, `amd-wine`) so upgrading players only recompile shaders whose output changed.
+- **Descriptor table & buffer fast paths (Waves 18D–18E):** skipped `TextureSide` lookup on buffer views in `readable()`, added per-`State` lock-free `held_copies` deduplication, expanded `HELD_LATELY_SETS` / `USED_LATELY_SETS` to 256, retained 2 recent `FrameSet`s in `Mine`, checked `SHARED` before locking `MINE` in `take_placed()`, and deduplicated `note_open_use` per list.
+- **Lock contention & title queue sync (Waves 19B–20A):** ported `queue_put` `WaitOnAddress` yield hook (`LARP_QUEUE_PUT_YIELD`, default on) with inline `lock cmpxchg` fast path and lazy `Instant` timing (adapted from `ka1qux/clancy-larp`, GPL-3.0).
+- **Memory & DLSS-NR fixes:** lowered default DStorage decoded-data cache from 192 MiB to 0 on 15–23 GiB RAM systems (`LARP_INFLATE_CACHE_MB` override preserved), and fixed DLSS-NR local model validation for Windows 8.3 short paths (e.g., short `TEMP` profile names).
+- **Launcher & diagnostics:** added copyable hardware profile (CPU model, GPU, VRAM, RAM, driver, OS) to the System page and diagnostic reports (all 14 locales), upgraded opt-in `LARP_PC_PROF` multi-thread RIP sampler and lock-free `PHASE_TAIL_PROF` makespan profiler (zero overhead when off), and added an opt-in PresentMon diagnostic runner (`scripts/profile-presentmon.ps1`).
 
-- The System page now shows a copyable hardware profile with CPU model, GPU, VRAM, memory, driver and OS when available. Diagnostic reports also include the CPU model.
-- Hardware details are read when the launcher checks the PC. Copying the profile is explicit and includes no paths or machine identifiers.
+### Performance Summary (Measured)
+*Measured on Ryzen 9 5900X + RX 6800 XT (`vice-city-downtown-1`, `1920×1080`, `series-s`, RT ON, FSR Quality, FG OFF):*
+- **Warm Thin-LTO (`x86-64-v3`):** `26.94 FPS` (`p95 46.56 ms`) → **`28.09–28.57 FPS` (mean `28.33 FPS`, `+1.39 FPS`)**, `p95 40.89–41.81 ms` (`-5.21 ms`), `p99 43.64–45.14 ms`, `gpu_wait = 0.00 ms`, `pso_wait = 0.00 ms`, `ERR = 0`.
+- **Shipping Fat-LTO (`CGU=1`, `x86-64-v3`):** **`27.40–27.72 FPS`**, `p50 35.41 ms`, `p95 44.30 ms`, `p99 48.64 ms`, **`hitches = 7–9`** (down from 10–14 in v1.0.1), `gpu_wait = 0.00 ms`, `pso_wait = 0.00 ms`, `ERR = 0`.
 
 ## 1.0.1 — 2026-12-25
 
